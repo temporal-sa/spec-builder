@@ -1,0 +1,37 @@
+# syntax=docker/dockerfile:1.7
+
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    PATH="/app/.venv/bin:$PATH" \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PROJECT_ENVIRONMENT=/app/.venv \
+    SPEC_BUILDER_RUNTIME_ROOT=/data/spec-builder
+
+WORKDIR /app
+
+RUN useradd \
+    --create-home \
+    --home-dir /home/specbuilder \
+    --shell /usr/sbin/nologin \
+    --uid 10001 \
+    specbuilder
+
+COPY pyproject.toml uv.lock ./
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-install-project
+
+COPY src ./src
+
+RUN mkdir -p /data/spec-builder \
+    && chown -R specbuilder:specbuilder /app /data/spec-builder
+
+USER specbuilder
+
+VOLUME ["/data/spec-builder"]
+
+CMD ["python", "-m", "src.workflows.spec_builder.worker"]

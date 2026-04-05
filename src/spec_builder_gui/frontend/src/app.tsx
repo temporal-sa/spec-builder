@@ -12,7 +12,7 @@ function AppShell() {
         <div className="brand-lockup">
           <span className="brand-dot" aria-hidden="true" />
           <div>
-            <p className="eyebrow">Local Studio</p>
+            <p className="eyebrow">Spec Studio</p>
             <h1>Spec Builder</h1>
           </div>
         </div>
@@ -30,11 +30,11 @@ function AppShell() {
         </nav>
 
         <section className="sidebar-player">
-          <p className="eyebrow">Worker Reminder</p>
-          <h2>Keep the Temporal worker running.</h2>
+          <p className="eyebrow">Worker Link</p>
+          <h2>Keep the Temporal worker reachable.</h2>
           <p>
-            The local GUI submits jobs and polls state, but the spec builder worker remains its own
-            process.
+            The GUI submits jobs and polls workflow state, but execution still depends on a worker
+            polling the spec-builder task queue.
           </p>
         </section>
       </aside>

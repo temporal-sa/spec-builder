@@ -16,6 +16,7 @@ with workflow.unsafe.imports_passed_through():
     from temporalio.client import Client  # noqa: PLC0415
     from temporalio.contrib.pydantic import pydantic_data_converter  # noqa: PLC0415
 
+    from src.spec_builder_runtime_config import managed_outputs_root, temporal_address
     from src.workflows.spec_builder.custom_types import (
         AcquireContentInput,
         ApproveDraftInput,
@@ -871,7 +872,10 @@ class SpecBuilderWorkflow:
 
 async def main() -> None:  # pragma: no cover
     """Connect to Temporal and execute a local sample run."""
-    client = await Client.connect("localhost:7233", data_converter=pydantic_data_converter)
+    client = await Client.connect(
+        temporal_address(),
+        data_converter=pydantic_data_converter,
+    )
     sample_input = SpecBuilderInput(
         job_id="spec-builder-sample",
         artifacts=[
@@ -884,7 +888,7 @@ async def main() -> None:  # pragma: no cover
         ],
         user_intent="Generate a Temporal implementation-ready spec.",
         output_targets=["markdown_spec", "structured_json"],
-        output_directory=".spec_builder_runtime/manual-output",
+        output_directory=str(managed_outputs_root() / "manual-output"),
     )
     result = await client.execute_workflow(
         SpecBuilderWorkflow.run,

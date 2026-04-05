@@ -136,7 +136,7 @@ export type JobDetail = {
 
 export type CreateJobRequest = {
   projectName: string;
-  outputDirectory: string;
+  outputDirectory?: string;
   artifactIds: string[];
   userIntent?: string;
   requireHumanApproval?: boolean;

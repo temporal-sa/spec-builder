@@ -14,6 +14,14 @@ from src.spec_builder_gui.api_models import (
     SubmitReviewRequest,
 )
 from src.spec_builder_gui.job_store import GuiJobStore
+from src.spec_builder_runtime_config import (
+    frontend_dist_dir as configured_frontend_dist_dir,
+    gui_bind_host,
+    gui_bind_port,
+    gui_runtime_root,
+    managed_outputs_root,
+    temporal_address,
+)
 from src.spec_builder_gui.service import (
     GuiServiceError,
     SpecBuilderGuiService,
@@ -169,14 +177,17 @@ def create_app(
         client_max_size=30 * 1024 * 1024,
     )
     app[SERVICE_APP_KEY] = service
-    app[FRONTEND_DIST_APP_KEY] = frontend_dist_dir or DEFAULT_FRONTEND_DIST
+    app[FRONTEND_DIST_APP_KEY] = (
+        frontend_dist_dir or configured_frontend_dist_dir(DEFAULT_FRONTEND_DIST)
+    )
 
     async def startup(application: web.Application) -> None:
         if application[SERVICE_APP_KEY] is None:
-            gateway = await TemporalSpecBuilderGateway.connect()
+            gateway = await TemporalSpecBuilderGateway.connect(temporal_address())
             application[SERVICE_APP_KEY] = SpecBuilderGuiService(
-                job_store=GuiJobStore(),
+                job_store=GuiJobStore(root=gui_runtime_root()),
                 temporal_gateway=gateway,
+                managed_output_root=managed_outputs_root(),
             )
 
     app.on_startup.append(startup)
@@ -204,9 +215,11 @@ async def main() -> None:
     app = create_app()
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 8080)
+    host = gui_bind_host()
+    port = gui_bind_port()
+    site = web.TCPSite(runner, host, port)
     await site.start()
-    print("Spec Builder GUI available at http://127.0.0.1:8080")  # noqa: T201
+    print(f"Spec Builder GUI available at http://{host}:{port}")  # noqa: T201
     try:
         while True:
             await asyncio.sleep(3600)

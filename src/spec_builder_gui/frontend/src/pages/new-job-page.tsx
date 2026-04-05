@@ -103,12 +103,9 @@ export function NewJobPage() {
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmedProjectName = projectName.trim();
+    const trimmedOutputDirectory = outputDirectory.trim();
     if (!trimmedProjectName) {
       setFormError("Project name is required.");
-      return;
-    }
-    if (!outputDirectory.trim()) {
-      setFormError("Output directory is required.");
       return;
     }
     if (uploadedArtifacts.length === 0) {
@@ -120,7 +117,7 @@ export function NewJobPage() {
     try {
       const created = await api.createJob({
         projectName: trimmedProjectName,
-        outputDirectory: outputDirectory.trim(),
+        outputDirectory: trimmedOutputDirectory || undefined,
         artifactIds: uploadedArtifacts.map((artifact) => artifact.artifactId!),
         userIntent: userIntent.trim() || undefined,
         requireHumanApproval,
@@ -143,7 +140,7 @@ export function NewJobPage() {
           <p className="eyebrow">Studio Session</p>
           <h1>Spin up a spec workspace.</h1>
           <p className="hero-copy">
-            Upload PDFs and diagrams, point the workflow at a local folder, and track every
+            Upload PDFs and diagrams, launch a workflow from the browser, and track every
             iteration without dropping into the CLI.
           </p>
         </div>
@@ -159,7 +156,7 @@ export function NewJobPage() {
         <section className="surface-card">
           <div className="section-heading">
             <h2>New Job</h2>
-            <p>Name the project, upload source files, and choose where the final spec lands.</p>
+            <p>Name the project, upload source files, and optionally pin the export folder.</p>
           </div>
 
           <label className="field">
@@ -193,12 +190,12 @@ export function NewJobPage() {
           </label>
 
           <label className="field">
-            <span>Output Directory</span>
+            <span>Output Directory (Optional)</span>
             <div className="inline-actions">
               <input
                 value={outputDirectory}
                 onChange={(event) => setOutputDirectory(event.target.value)}
-                placeholder="/Users/you/spec-output"
+                placeholder="Leave blank to use a server-managed export folder"
               />
               <button
                 type="button"
@@ -209,6 +206,10 @@ export function NewJobPage() {
                 {directoryPicking ? "Picking..." : "Pick Folder"}
               </button>
             </div>
+            <small>
+              When blank, the backend assigns a managed output directory and the final markdown
+              remains downloadable from the job detail page.
+            </small>
           </label>
 
           <label className="toggle-row">

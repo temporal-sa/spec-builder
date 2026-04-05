@@ -37,6 +37,7 @@ from src.spec_builder_gui.api_models import (
     UploadArtifactResponse,
 )
 from src.spec_builder_gui.job_store import GuiJobStore, path_to_uri, uri_to_path
+from src.spec_builder_runtime_config import managed_outputs_root, temporal_address
 from src.workflows.spec_builder.custom_types import (
     ApproveDraftInput,
     ArtifactInput,
@@ -179,9 +180,12 @@ class TemporalSpecBuilderGateway:
         self.client = client
 
     @classmethod
-    async def connect(cls, target_host: str = "localhost:7233") -> TemporalSpecBuilderGateway:
+    async def connect(cls, target_host: str | None = None) -> TemporalSpecBuilderGateway:
         """Connect to Temporal and build a gateway instance."""
-        client = await Client.connect(target_host, data_converter=pydantic_data_converter)
+        client = await Client.connect(
+            target_host or temporal_address(),
+            data_converter=pydantic_data_converter,
+        )
         return cls(client)
 
     async def start_workflow(
@@ -280,9 +284,21 @@ class TemporalSpecBuilderGateway:
 class SpecBuilderGuiService:
     """Application service for the local spec builder GUI."""
 
-    def __init__(self, *, job_store: GuiJobStore, temporal_gateway: TemporalGateway) -> None:
+    def __init__(
+        self,
+        *,
+        job_store: GuiJobStore,
+        temporal_gateway: TemporalGateway,
+        managed_output_root: Path | str | None = None,
+    ) -> None:
         self.job_store = job_store
         self.temporal_gateway = temporal_gateway
+        self.managed_output_root = (
+            Path(managed_output_root).expanduser().resolve()
+            if managed_output_root is not None
+            else managed_outputs_root()
+        )
+        self.managed_output_root.mkdir(parents=True, exist_ok=True)
 
     async def _invoke_temporal_action(
         self,
@@ -321,6 +337,11 @@ class SpecBuilderGuiService:
         if not os.access(path, os.W_OK):
             message = f"Output directory is not writable: {path}"
             raise GuiServiceError(message)
+        return str(path)
+
+    def _allocate_managed_output_directory(self, *, job_id: str, project_name: str) -> str:
+        path = self.managed_output_root / f"{slugify(project_name)}-{job_id.removeprefix('job-')}"
+        path.mkdir(parents=True, exist_ok=True)
         return str(path)
 
     def _sanitize_download_name(self, project_name: str) -> str:
@@ -526,8 +547,13 @@ class SpecBuilderGuiService:
         total_size = sum(artifact.size_bytes for artifact in artifacts)
         if total_size > MAX_TOTAL_UPLOAD_SIZE_BYTES:
             raise GuiServiceError("Combined upload size exceeds the 200 MiB limit.")
-        output_directory = self._validate_output_directory(request.output_directory)
         job_id = f"job-{uuid.uuid4().hex[:12]}"
+        requested_output_directory = request.output_directory.strip() if request.output_directory else ""
+        output_directory = (
+            self._validate_output_directory(requested_output_directory)
+            if requested_output_directory
+            else self._allocate_managed_output_directory(job_id=job_id, project_name=project_name)
+        )
         workflow_id = f"spec-builder-ui-{job_id}"
         started_at = utc_now()
         workflow_input = SpecBuilderInput(

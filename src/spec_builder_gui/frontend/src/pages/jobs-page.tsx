@@ -113,7 +113,7 @@ export function JobsPage({ finalOnly = false }: JobsPageProps) {
           <p className="hero-copy">
             {finalOnly
               ? "Browse prior specs, reopen the markdown, and launch a revision when the draft needs another cut."
-              : "Track running and waiting jobs with the same rhythm you’d expect from a polished local studio app."}
+              : "Track running and waiting jobs with the same rhythm you’d expect from a polished workflow console."}
           </p>
         </div>
       </section>

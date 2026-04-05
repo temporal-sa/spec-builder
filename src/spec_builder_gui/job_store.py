@@ -7,8 +7,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from src.spec_builder_gui.api_models import StoredJobRecord, UploadedArtifact
-
-GUI_RUNTIME_ROOT = Path(".spec_builder_runtime/gui")
+from src.spec_builder_runtime_config import gui_runtime_root
 
 
 def path_to_uri(path: Path) -> str:
@@ -29,8 +28,8 @@ def uri_to_path(uri: str) -> Path:
 class GuiJobStore:
     """Persist GUI artifacts and job records under `.spec_builder_runtime/gui/`."""
 
-    def __init__(self, root: Path | str = GUI_RUNTIME_ROOT) -> None:
-        self.root = Path(root)
+    def __init__(self, root: Path | str | None = None) -> None:
+        self.root = Path(root) if root is not None else gui_runtime_root()
         self.artifacts_dir = self.root / "artifacts"
         self.artifact_files_dir = self.artifacts_dir / "files"
         self.jobs_dir = self.root / "jobs"

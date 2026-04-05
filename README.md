@@ -6,7 +6,7 @@
 
 ## Introduction
 
-A modern, production-ready template for building Temporal applications using the [Temporal Python SDK](https://docs.temporal.io/dev-guide/python). The repository now includes a `spec_builder` workflow package plus a local GUI stack that turns local artifacts into an implementation-ready Temporal specification with structured review checkpoints and persisted outputs.
+A modern, production-ready template for building Temporal applications using the [Temporal Python SDK](https://docs.temporal.io/dev-guide/python). The repository now includes a `spec_builder` workflow package plus a GUI stack that turns uploaded artifacts into an implementation-ready Temporal specification with structured review checkpoints and persisted outputs.
 
 ## What's Included
 
@@ -15,7 +15,7 @@ A modern, production-ready template for building Temporal applications using the
 - Documentation for Temporal patterns and testing
 - [AGENTS.md](https://agents.md/) guidance for coding agents working in the repo
 - A `src/workflows/spec_builder/` workflow package with typed models, child workflows, Gemini-backed activities, and tests
-- A `src/spec_builder_gui/` local web app backend and React frontend for job submission, review, and revision flows
+- A `src/spec_builder_gui/` web app backend and React frontend for job submission, review, and revision flows
 
 ## Getting Started
 
@@ -66,6 +66,12 @@ SPEC_BUILDER_GEMINI_MAX_ATTEMPTS=3
    uv run -m src.workflows.spec_builder.worker
    ```
 
+1. **Build the worker container image**
+
+   ```bash
+   docker build -f Dockerfile.worker -t spec-builder-worker:latest .
+   ```
+
 1. **Build the local GUI frontend**
 
    ```bash
@@ -75,7 +81,7 @@ SPEC_BUILDER_GEMINI_MAX_ATTEMPTS=3
    cd ../../.   cd ../../...
    ```
 
-1. **Run the local GUI backend**
+1. **Run the GUI backend**
 
    ```bash
    uv run -m src.spec_builder_gui.server
@@ -103,12 +109,12 @@ The workflow package lives in [`src/workflows/spec_builder/`](./src/workflows/sp
 
 ### What It Does
 
-- Accepts a typed `SpecBuilderInput` with local artifact references, user intent, output targets, and an output directory
+- Accepts a typed `SpecBuilderInput` with artifact references, user intent, output targets, and an output directory
 - Normalizes local markdown, text, image, diagram, slide, and PDF-like inputs into a persisted acquisition bundle
 - Produces structured extraction and intent classification outputs before drafting
 - Reviews the draft against Temporal best practices using a local best-practices corpus
 - Supports bounded revision loops, clarification pauses, human approval gates, and cancellation
-- Materializes final outputs into both `.spec_builder_runtime/<job_id>/` and the requested local `output_directory`
+- Materializes final outputs into both `.spec_builder_runtime/<job_id>/` and the requested `output_directory`
 
 ### Fixed Stage Pipeline
 
@@ -151,22 +157,22 @@ Signals:
 - `reject_draft`
 - `cancel_job`
 
-These handlers are the live integration surface used by the same-machine GUI status panel and review surface.
+These handlers are the live integration surface used by the GUI status panel and review surface.
 
 ## Spec Builder GUI
 
-The GUI backend and frontend live under [`src/spec_builder_gui/`](./src/spec_builder_gui/). The browser talks only to the local `aiohttp` backend, which persists GUI job metadata under `.spec_builder_runtime/gui/` and proxies Temporal workflow operations.
+The GUI backend and frontend live under [`src/spec_builder_gui/`](./src/spec_builder_gui/). The browser talks only to the `aiohttp` backend, which persists GUI job metadata under `.spec_builder_runtime/gui/` and proxies Temporal workflow operations.
 
 ### Backend API
 
-- `POST /api/artifacts`: upload one PDF or image artifact into local runtime storage
+- `POST /api/artifacts`: upload one PDF or image artifact into runtime storage
 - `POST /api/jobs`: create and start a `SpecBuilderWorkflow`
 - `GET /api/jobs`: list and refresh jobs
 - `GET /api/jobs/:jobId`: load job detail, current draft markdown, stage state, violations, and review actions
 - `POST /api/jobs/:jobId/review`: approve, reject, force-finalize, clarify, or cancel an active job
 - `POST /api/jobs/:jobId/revise`: create a linked revision job from prior output plus revision notes
 - `GET /api/jobs/:jobId/download`: download final markdown output
-- `POST /api/system/pick-output-directory`: attempt a native local directory picker on supported hosts
+- `POST /api/system/pick-output-directory`: attempt a native output-directory picker on supported hosts
 
 ### Frontend Views
 
@@ -198,7 +204,7 @@ The workflow persists large artifacts under `.spec_builder_runtime/<job_id>/` us
 - `corpus`
 - `final`
 
-The final persistence step writes real local files into the requested `output_directory`, including:
+The final persistence step writes real files into the requested `output_directory`, including:
 
 - `spec.md`
 - `spec.json`
@@ -226,6 +232,52 @@ Optional overrides:
 - `SPEC_BUILDER_GEMINI_DRAFT_SPEC_MODEL`
 - `SPEC_BUILDER_GEMINI_BEST_PRACTICES_REVIEW_MODEL`
 - `SPEC_BUILDER_GEMINI_SUPERVISOR_DECISION_MODEL`
+
+### Deployment-Oriented Configuration
+
+The worker and GUI backend now support environment-driven deployment configuration.
+
+- `SPEC_BUILDER_TEMPORAL_ADDRESS`: Temporal frontend address used by the worker and GUI backend. Default: `localhost:7233`
+- `SPEC_BUILDER_RUNTIME_ROOT`: shared runtime root used for workflow artifacts and caches. Default: `.spec_builder_runtime`
+- `SPEC_BUILDER_GUI_RUNTIME_ROOT`: GUI metadata and uploaded artifact root. Default: `<SPEC_BUILDER_RUNTIME_ROOT>/gui`
+- `SPEC_BUILDER_OUTPUT_ROOT`: server-managed export root used when a new job does not specify `output_directory`. Default: `<SPEC_BUILDER_RUNTIME_ROOT>/exports`
+- `SPEC_BUILDER_GUI_HOST`: GUI backend bind host. Default: `127.0.0.1`
+- `SPEC_BUILDER_GUI_PORT`: GUI backend bind port. Default: `8080`
+- `SPEC_BUILDER_FRONTEND_DIST_DIR`: optional override for the compiled frontend directory the backend serves
+
+For independent deployment, the simplest model is:
+
+- mount one shared writable volume at the same path for the GUI backend and worker
+- point `SPEC_BUILDER_RUNTIME_ROOT` at that volume
+- let the GUI create server-managed output directories by leaving `output_directory` blank during job creation
+
+### Worker Container Image
+
+The repository includes [`Dockerfile.worker`](./Dockerfile.worker) for the Temporal worker.
+
+Build it with:
+
+```bash
+docker build -f Dockerfile.worker -t spec-builder-worker:latest .
+```
+
+Run it with:
+
+```bash
+docker run --rm \
+  --network spec-builder \
+  -e GEMINI_API_KEY=your-api-key \
+  -e SPEC_BUILDER_TEMPORAL_ADDRESS=temporal:7233 \
+  -e SPEC_BUILDER_RUNTIME_ROOT=/data/spec-builder \
+  -v spec-builder-runtime:/data/spec-builder \
+  spec-builder-worker:latest
+```
+
+Notes:
+
+- The worker does not expose an HTTP port.
+- For GUI-launched jobs, the worker and GUI backend must mount the same shared volume at the same path and use the same `SPEC_BUILDER_RUNTIME_ROOT`.
+- The default in the container is `SPEC_BUILDER_RUNTIME_ROOT=/data/spec-builder`.
 
 ### Package Layout
 

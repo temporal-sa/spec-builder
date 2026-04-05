@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlparse
 from pydantic import Field
 from temporalio import activity
 
+from src.spec_builder_runtime_config import runtime_root
 from src.workflows.spec_builder.custom_types import (
     AcquisitionOutput,
     AcquiredArtifact,
@@ -63,7 +64,6 @@ from src.workflows.spec_builder.prompts.activity_prompts import (
     build_supervisor_decision_system_instruction,
 )
 
-RUNTIME_ROOT = Path(".spec_builder_runtime")
 DEFAULT_CORPUS_PATH = Path("src/resources/sa_workflow_design_best_practices_critic_guide.md")
 
 
@@ -75,7 +75,7 @@ class ReviewAssessment(StrictModel):
 
 
 def _runtime_dir(job_id: str) -> Path:
-    path = RUNTIME_ROOT / job_id
+    path = runtime_root() / job_id
     path.mkdir(parents=True, exist_ok=True)
     return path
 

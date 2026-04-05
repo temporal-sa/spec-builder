@@ -148,7 +148,7 @@ class CreateJobRequest(ApiModel):
     """Request payload for job creation."""
 
     project_name: str
-    output_directory: str
+    output_directory: str | None = None
     artifact_ids: list[str]
     user_intent: str | None = None
     require_human_approval: bool = True

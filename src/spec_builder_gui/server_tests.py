@@ -212,7 +212,11 @@ async def app_client(tmp_path: Path):
     """Create a test client around the GUI aiohttp app."""
     gateway = FakeTemporalGateway()
     store = GuiJobStore(tmp_path / "gui-store")
-    service = SpecBuilderGuiService(job_store=store, temporal_gateway=gateway)
+    service = SpecBuilderGuiService(
+        job_store=store,
+        temporal_gateway=gateway,
+        managed_output_root=tmp_path / "managed-outputs",
+    )
     app = create_app(service=service, frontend_dist_dir=tmp_path / "frontend-dist")
     async with TestServer(app) as server, TestClient(server) as client:
         yield client, service, gateway
@@ -272,6 +276,30 @@ async def test_post_jobs_should_start_workflow_with_expected_input(tmp_path: Pat
         assert project_name == "Spotify Sync"
         assert workflow_input.options.require_human_approval is True
         assert workflow_input.artifacts[0].mime_type == "application/pdf"
+
+
+@pytest.mark.asyncio
+async def test_post_jobs_should_allocate_a_managed_output_directory_when_one_is_omitted(
+    tmp_path: Path,
+) -> None:
+    """Creating a job without an output directory should use the service-managed export root."""
+    async with app_client(tmp_path) as (client, service, gateway):
+        artifact = await upload_test_artifact(client)
+        response = await client.post(
+            "/api/jobs",
+            json=CreateJobRequest(
+                project_name="Managed Output",
+                artifact_ids=[str(artifact["artifactId"])],
+            ).model_dump(by_alias=True),
+        )
+        payload = await response.json()
+        record = service.job_store.get_job(payload["jobId"])
+
+        assert response.status == 201
+        assert record is not None
+        assert Path(record.output_directory).exists()
+        assert Path(record.output_directory).is_relative_to(tmp_path / "managed-outputs")
+        assert gateway.started_inputs[0][2].output_directory == record.output_directory
 
 
 @pytest.mark.asyncio
