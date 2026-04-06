@@ -35,6 +35,7 @@ from src.workflows.spec_builder.custom_types import (
     TemporalBestPracticesReviewInput,
     TraceabilityEntry,
 )
+from src.workflows.spec_builder.local_ocr_executor import LocalOcrExecutorError
 from src.workflows.spec_builder.spec_builder_activities import (
     acquire_content,
     persist_final_outputs,
@@ -64,7 +65,9 @@ class FakeExecutor:
             )
         raise AssertionError("Unexpected generate_structured invocation")
 
-    def embed_texts(self, texts: list[str], *, task_type: str, title: str | None = None) -> list[list[float]]:
+    def embed_texts(
+        self, texts: list[str], *, task_type: str, title: str | None = None
+    ) -> list[list[float]]:
         """Return deterministic vectors that prefer determinism-related content."""
         _ = title
         vectors: list[list[float]] = []
@@ -158,7 +161,9 @@ def build_draft() -> DraftSpecOutput:
             title="Spec",
             objective="Build a workflow spec.",
             scope=["Generate a markdown spec"],
-            components=[StructuredSpecComponent(name="Parent Workflow", responsibilities=["Orchestrate"])],
+            components=[
+                StructuredSpecComponent(name="Parent Workflow", responsibilities=["Orchestrate"])
+            ],
             execution_flow=["Acquire", "Draft", "Review"],
             data_contracts=[{"name": "SpecBuilderInput"}],
             error_handling=["Retry transient failures."],
@@ -214,7 +219,7 @@ class TestSpecBuilderActivities:
     """Behavior tests for spec builder activities."""
 
     @pytest.mark.asyncio
-    async def test_acquire_content_should_route_text_and_image_inputs_and_capture_clarifications(
+    async def test_acquire_content_should_prefer_local_ocr_for_image_inputs_and_capture_clarifications(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -228,11 +233,27 @@ class TestSpecBuilderActivities:
         notes_path = tmp_path / "notes.md"
         notes_path.write_text("# Notes\n\nTemporal workflow details.\n", encoding="utf-8")
         image_path = tmp_path / "diagram.png"
-        image_path.write_bytes(b"\x89PNG\r\n\x1a\nfake-image-data")
+        image_path.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-image-data")
+
+        local_ocr_calls = {"count": 0}
+
+        def fake_local_ocr(**_: object) -> AcquiredArtifact:
+            local_ocr_calls["count"] += 1
+            return AcquiredArtifact(
+                artifact_id="diagram-001",
+                type="diagram",
+                extracted_text="diagram summary",
+                confidence=0.73,
+                warnings=["low-resolution image"],
+            )
 
         monkeypatch.setattr(
-            "src.workflows.spec_builder.spec_builder_activities._load_executor",
-            lambda: FakeExecutor(),
+            "src.workflows.spec_builder.spec_builder_activities._extract_with_local_ocr",
+            fake_local_ocr,
+        )
+        monkeypatch.setattr(
+            "src.workflows.spec_builder.spec_builder_activities._extract_with_gemini",
+            lambda **_: (_ for _ in ()).throw(AssertionError("Gemini fallback should not run")),
         )
 
         activity_environment = ActivityEnvironment()
@@ -264,10 +285,13 @@ class TestSpecBuilderActivities:
         )
 
         artifact_ids = {artifact.artifact_id for artifact in result.artifacts}
+        assert local_ocr_calls["count"] == 1
         assert "notes-001" in artifact_ids
         assert "diagram-001" in artifact_ids
         assert "clarification-clarification-1" in artifact_ids
-        text_artifact = next(artifact for artifact in result.artifacts if artifact.artifact_id == "notes-001")
+        text_artifact = next(
+            artifact for artifact in result.artifacts if artifact.artifact_id == "notes-001"
+        )
         diagram_artifact = next(
             artifact for artifact in result.artifacts if artifact.artifact_id == "diagram-001"
         )
@@ -275,6 +299,129 @@ class TestSpecBuilderActivities:
         assert diagram_artifact.visual_elements == []
         assert diagram_artifact.normalized_text_uri is not None
         assert result.source_bundle_uri is not None
+
+    @pytest.mark.asyncio
+    async def test_acquire_content_should_fall_back_to_gemini_when_local_ocr_is_unavailable(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        Scenario: Local OCR fallback
+        Given the local OCR endpoint is unavailable for an image artifact
+        When acquisition runs
+        Then the activity should fall back to the Gemini-backed multimodal path
+        """
+        image_path = tmp_path / "diagram.png"
+        image_path.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-image-data")
+        gemini_calls = {"count": 0}
+
+        monkeypatch.setattr(
+            "src.workflows.spec_builder.spec_builder_activities._extract_with_local_ocr",
+            lambda **_: (_ for _ in ()).throw(LocalOcrExecutorError("local model offline")),
+        )
+
+        def fake_gemini(**_: object) -> AcquiredArtifact:
+            gemini_calls["count"] += 1
+            return AcquiredArtifact(
+                artifact_id="diagram-001",
+                type="diagram",
+                extracted_text="gemini fallback summary",
+                confidence=0.81,
+                warnings=[],
+            )
+
+        monkeypatch.setattr(
+            "src.workflows.spec_builder.spec_builder_activities._extract_with_gemini",
+            fake_gemini,
+        )
+
+        activity_environment = ActivityEnvironment()
+        result = await activity_environment.run(
+            acquire_content,
+            AcquireContentInput(
+                job_id="job-acquire-fallback",
+                artifacts=[
+                    ArtifactInput(
+                        artifact_id="diagram-001",
+                        uri=str(image_path),
+                        type="diagram",
+                        title="Diagram",
+                    )
+                ],
+            ),
+        )
+
+        assert gemini_calls["count"] == 1
+        diagram_artifact = next(
+            artifact for artifact in result.artifacts if artifact.artifact_id == "diagram-001"
+        )
+        assert diagram_artifact.extracted_text == "gemini fallback summary"
+        assert diagram_artifact.normalized_text_uri is not None
+
+    @pytest.mark.asyncio
+    async def test_acquire_content_should_route_pdfs_through_local_ocr_and_merge_pdf_text(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        Scenario: PDF acquisition with local OCR
+        Given a PDF artifact with extractable text
+        When acquisition runs
+        Then the output should merge PDF text extraction with local Gemma OCR output
+        """
+        pdf_path = tmp_path / "spec.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4\n%\x00\x00\x00\x00binary")
+        local_ocr_calls = {"count": 0}
+
+        monkeypatch.setattr(
+            "src.workflows.spec_builder.spec_builder_activities._read_pdf_text_if_available",
+            lambda _: "Extracted PDF text",
+        )
+
+        def fake_local_ocr(**_: object) -> AcquiredArtifact:
+            local_ocr_calls["count"] += 1
+            return AcquiredArtifact(
+                artifact_id="pdf-001",
+                type="document",
+                extracted_text="Gemma PDF OCR",
+                confidence=0.82,
+                warnings=[],
+            )
+
+        monkeypatch.setattr(
+            "src.workflows.spec_builder.spec_builder_activities._extract_with_local_ocr",
+            fake_local_ocr,
+        )
+        monkeypatch.setattr(
+            "src.workflows.spec_builder.spec_builder_activities._extract_with_gemini",
+            lambda **_: (_ for _ in ()).throw(AssertionError("Gemini fallback should not run")),
+        )
+
+        activity_environment = ActivityEnvironment()
+        result = await activity_environment.run(
+            acquire_content,
+            AcquireContentInput(
+                job_id="job-acquire-pdf",
+                artifacts=[
+                    ArtifactInput(
+                        artifact_id="pdf-001",
+                        uri=str(pdf_path),
+                        type="document",
+                        title="Spec PDF",
+                        mime_type="application/pdf",
+                    )
+                ],
+            ),
+        )
+
+        assert local_ocr_calls["count"] == 1
+        pdf_artifact = next(
+            artifact for artifact in result.artifacts if artifact.artifact_id == "pdf-001"
+        )
+        assert pdf_artifact.extracted_text == "Extracted PDF text\n\nGemma PDF OCR"
+        assert pdf_artifact.normalized_text_uri is not None
 
     @pytest.mark.asyncio
     async def test_persist_final_outputs_should_materialize_files_to_requested_output_directory(
@@ -352,7 +499,9 @@ class TestSpecBuilderActivities:
         )
 
         assert result[0].text.startswith("# Determinism")
-        cache_files = list((Path(".spec_builder_runtime") / "job-retrieval" / "corpus").glob("*.embeddings.json"))
+        cache_files = list(
+            (Path(".spec_builder_runtime") / "job-retrieval" / "corpus").glob("*.embeddings.json")
+        )
         assert cache_files
 
     @pytest.mark.asyncio

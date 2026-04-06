@@ -14,7 +14,7 @@ A modern, production-ready template for building Temporal applications using the
 - Pre-configured development tooling with Ruff, Poe, and pre-commit
 - Documentation for Temporal patterns and testing
 - [AGENTS.md](https://agents.md/) guidance for coding agents working in the repo
-- A `src/workflows/spec_builder/` workflow package with typed models, child workflows, Gemini-backed activities, and tests
+- A `src/workflows/spec_builder/` workflow package with typed models, child workflows, Gemma-backed local stages, local OCR, and tests
 - A `src/spec_builder_gui/` local web app backend and React frontend for job submission, review, and revision flows
 
 ## Getting Started
@@ -23,18 +23,25 @@ A modern, production-ready template for building Temporal applications using the
 
 - [uv](https://docs.astral.sh/uv/)
 - [Temporal CLI](https://docs.temporal.io/cli#install)
-- `GEMINI_API_KEY` or `GOOGLE_API_KEY` for real Gemini-backed activity execution
+- [Ollama](https://ollama.com/) for local Gemma execution
+- `GEMINI_API_KEY` or `GOOGLE_API_KEY` only if you want Gemini fallback for acquisition
 
 ### Local Environment
 
-`GeminiExecutor` now loads the nearest project `.env` automatically via `python-dotenv`, without overriding variables that are already exported in the shell.
+The stage executor and OCR adapters now load the nearest project `.env` automatically via `python-dotenv`, without overriding variables that are already exported in the shell. By default, structured generation, retrieval embeddings, and OCR all target the strongest discovered local `gemma-4-31b-it` variant.
 
 Example:
 
 ```bash
-GEMINI_API_KEY=your-key-here
-SPEC_BUILDER_GEMINI_REQUEST_TIMEOUT_SECONDS=60
-SPEC_BUILDER_GEMINI_MAX_ATTEMPTS=3
+SPEC_BUILDER_OLLAMA_BASE_URL=http://127.0.0.1:11434/v1
+SPEC_BUILDER_OLLAMA_MODEL_PATTERN=gemma-4-31b-it
+# Optional: pin an exact model id instead of auto-discovery.
+# SPEC_BUILDER_OLLAMA_GENERATION_MODEL=gemma-4-31b-it
+# SPEC_BUILDER_OLLAMA_EMBEDDING_MODEL=gemma-4-31b-it
+SPEC_BUILDER_LOCAL_OCR_BASE_URL=http://127.0.0.1:11434/v1
+SPEC_BUILDER_LOCAL_OCR_MODEL_PATTERN=gemma-4-31b-it
+# Optional Gemini fallback for acquisition failures or unsupported local OCR inputs.
+# GEMINI_API_KEY=your-key-here
 ```
 
 ### Quick Start
@@ -62,7 +69,7 @@ SPEC_BUILDER_GEMINI_MAX_ATTEMPTS=3
 1. **Run the spec builder worker**
 
    ```bash
-   export GEMINI_API_KEY=your-api-key
+   export SPEC_BUILDER_OLLAMA_MODEL_PATTERN=gemma-4-31b-it
    uv run -m src.workflows.spec_builder.worker
    ```
 
@@ -206,34 +213,49 @@ The final persistence step writes real local files into the requested `output_di
 - `best_practices_review.json`
 - `issues.json`
 
-### Gemini Configuration
+### Ollama Configuration
 
-Runtime configuration is handled by [`src/workflows/spec_builder/gemini_executor.py`](./src/workflows/spec_builder/gemini_executor.py).
-
-Required environment variables:
-
-- `GEMINI_API_KEY` or `GOOGLE_API_KEY`
+Runtime configuration for the non-acquisition stages is handled by [`src/workflows/spec_builder/ollama_executor.py`](./src/workflows/spec_builder/ollama_executor.py). By default, it auto-selects the strongest discovered `gemma-4-31b-it` model from the configured Ollama endpoint and uses that same model for both structured generation and retrieval embeddings unless you pin explicit overrides.
 
 Optional overrides:
 
-- `SPEC_BUILDER_GEMINI_REQUEST_TIMEOUT_SECONDS`
-- `SPEC_BUILDER_GEMINI_MAX_ATTEMPTS`
-- `SPEC_BUILDER_GEMINI_EMBEDDING_MODEL`
-- `SPEC_BUILDER_GEMINI_ACQUIRE_CONTENT_MODEL`
-- `SPEC_BUILDER_GEMINI_STRUCTURED_EXTRACTION_MODEL`
-- `SPEC_BUILDER_GEMINI_INTENT_CLASSIFICATION_MODEL`
-- `SPEC_BUILDER_GEMINI_EXTRACTION_CRITIC_MODEL`
-- `SPEC_BUILDER_GEMINI_DRAFT_SPEC_MODEL`
-- `SPEC_BUILDER_GEMINI_BEST_PRACTICES_REVIEW_MODEL`
-- `SPEC_BUILDER_GEMINI_SUPERVISOR_DECISION_MODEL`
+- `SPEC_BUILDER_OLLAMA_BASE_URL`
+- `SPEC_BUILDER_OLLAMA_API_KEY`
+- `SPEC_BUILDER_OLLAMA_REQUEST_TIMEOUT_SECONDS`
+- `SPEC_BUILDER_OLLAMA_MAX_ATTEMPTS`
+- `SPEC_BUILDER_OLLAMA_MODEL_PATTERN`
+- `SPEC_BUILDER_OLLAMA_GENERATION_MODEL`
+- `SPEC_BUILDER_OLLAMA_EMBEDDING_MODEL`
+- `SPEC_BUILDER_OLLAMA_STRUCTURED_EXTRACTION_MODEL`
+- `SPEC_BUILDER_OLLAMA_INTENT_CLASSIFICATION_MODEL`
+- `SPEC_BUILDER_OLLAMA_EXTRACTION_CRITIC_MODEL`
+- `SPEC_BUILDER_OLLAMA_DRAFT_SPEC_MODEL`
+- `SPEC_BUILDER_OLLAMA_BEST_PRACTICES_REVIEW_MODEL`
+- `SPEC_BUILDER_OLLAMA_SUPERVISOR_DECISION_MODEL`
+
+### Local OCR Configuration
+
+Image- and PDF-based acquisition now attempt local OCR first via [`src/workflows/spec_builder/local_ocr_executor.py`](./src/workflows/spec_builder/local_ocr_executor.py). The adapter expects an OpenAI-compatible local endpoint and auto-selects the strongest discovered `gemma-4-31b-it` variant before falling back to Gemini if local OCR is unavailable.
+
+Optional overrides:
+
+- `SPEC_BUILDER_LOCAL_OCR_BASE_URL`
+- `SPEC_BUILDER_LOCAL_OCR_API_KEY`
+- `SPEC_BUILDER_LOCAL_OCR_MODEL`
+- `SPEC_BUILDER_LOCAL_OCR_MODEL_PATTERN`
+- `SPEC_BUILDER_LOCAL_OCR_PDF_PAGE_LIMIT`
+- `SPEC_BUILDER_LOCAL_OCR_TIMEOUT_SECONDS`
+- `GEMINI_API_KEY` or `GOOGLE_API_KEY` for fallback acquisition via Gemini
 
 ### Package Layout
 
 - [`src/workflows/spec_builder/custom_types.py`](./src/workflows/spec_builder/custom_types.py): typed Pydantic contracts for workflow state, signals, queries, and stage outputs
 - [`src/workflows/spec_builder/spec_builder_workflow.py`](./src/workflows/spec_builder/spec_builder_workflow.py): parent workflow orchestration, queries, signals, approval gates, restart rules, and sample local execution
-- [`src/workflows/spec_builder/spec_builder_activities.py`](./src/workflows/spec_builder/spec_builder_activities.py): activity boundaries for acquisition, Gemini-backed stages, retrieval, and final artifact persistence
+- [`src/workflows/spec_builder/spec_builder_activities.py`](./src/workflows/spec_builder/spec_builder_activities.py): activity boundaries for acquisition, Gemma-backed stage execution, retrieval, and final artifact persistence
 - [`src/workflows/spec_builder/prompts/activity_prompts.py`](./src/workflows/spec_builder/prompts/activity_prompts.py): prompt builders for each model-backed stage
-- [`src/workflows/spec_builder/gemini_executor.py`](./src/workflows/spec_builder/gemini_executor.py): Gemini adapter with retries, typed parsing, model overrides, and attachments
+- [`src/workflows/spec_builder/ollama_executor.py`](./src/workflows/spec_builder/ollama_executor.py): Ollama adapter with Gemma auto-discovery, retries, typed parsing, embeddings, and stage model overrides
+- [`src/workflows/spec_builder/gemini_executor.py`](./src/workflows/spec_builder/gemini_executor.py): Gemini adapter used for acquisition fallback when local OCR is unavailable
+- [`src/workflows/spec_builder/local_ocr_executor.py`](./src/workflows/spec_builder/local_ocr_executor.py): local OpenAI-compatible OCR adapter that discovers the best available `gemma-4-31b-it` variant for image and PDF acquisition
 - [`src/workflows/spec_builder/worker.py`](./src/workflows/spec_builder/worker.py): worker bootstrap for the `spec-builder-task-queue`
 - [`src/workflows/spec_builder/tests/`](./src/workflows/spec_builder/tests/): workflow, activity, worker, and executor tests
 - [`src/spec_builder_gui/server.py`](./src/spec_builder_gui/server.py): local `aiohttp` backend that stores GUI metadata and proxies Temporal operations

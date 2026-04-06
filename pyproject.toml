@@ -10,6 +10,7 @@ dependencies = [
     "pydantic==2.12.4",
     "google-genai==1.66.0",
     "python-dotenv>=1.2.2",
+    "pypdf>=6.9.2",
 ]
 
 [dependency-groups]

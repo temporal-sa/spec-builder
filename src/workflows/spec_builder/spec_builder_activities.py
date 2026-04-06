@@ -6,12 +6,16 @@ import hashlib
 import json
 import math
 import mimetypes
+import os
 import re
 import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from pydantic import Field
+from pypdf import PdfReader, PdfWriter
 from temporalio import activity
 
 from src.workflows.spec_builder.custom_types import (
@@ -45,6 +49,8 @@ from src.workflows.spec_builder.custom_types import (
     TraceabilityEntry,
     TraceabilitySummary,
 )
+from src.workflows.spec_builder.local_ocr_executor import LocalOcrExecutor, LocalOcrExecutorError
+from src.workflows.spec_builder.ollama_executor import OllamaExecutor
 from src.workflows.spec_builder.gemini_executor import GeminiAttachment, GeminiExecutor
 from src.workflows.spec_builder.prompts.activity_prompts import (
     build_acquisition_prompt,
@@ -133,6 +139,15 @@ def _checksum_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
+def _embedding_cache_checksum(executor: object, corpus_text: str) -> str:
+    if hasattr(executor, "resolve_embedding_model"):
+        model_name = str(executor.resolve_embedding_model())
+    else:
+        model_name = "default-embedding-model"
+    payload = f"{model_name}\n{corpus_text}".encode("utf-8")
+    return _checksum_bytes(payload)
+
+
 def _looks_like_text(data: bytes) -> bool:
     if not data:
         return True
@@ -219,8 +234,140 @@ def _merge_acquired_artifacts(
     )
 
 
-def _load_executor() -> GeminiExecutor:
+def _read_pdf_text_if_available(path: Path) -> str | None:
+    try:
+        reader = PdfReader(path)
+    except Exception:  # noqa: BLE001
+        return None
+    page_text = [text for page in reader.pages if (text := (page.extract_text() or "").strip())]
+    merged_text = "\n\n".join(page_text).strip()
+    return merged_text or None
+
+
+def _pdf_ocr_page_limit() -> int:
+    raw_limit = os.getenv("SPEC_BUILDER_LOCAL_OCR_PDF_PAGE_LIMIT", "8")
+    try:
+        return max(1, int(raw_limit))
+    except ValueError:
+        return 8
+
+
+def _render_pdf_pages_to_attachments(raw_path: Path) -> tuple[list[GeminiAttachment], list[str]]:
+    if shutil.which("sips") is None:
+        message = "The `sips` command is required to rasterize PDFs for local OCR."
+        raise LocalOcrExecutorError(message)
+
+    try:
+        reader = PdfReader(raw_path)
+    except Exception as exc:  # noqa: BLE001
+        message = f"Unable to read PDF for local OCR: {exc}"
+        raise LocalOcrExecutorError(message) from None
+
+    page_limit = _pdf_ocr_page_limit()
+    truncated = len(reader.pages) > page_limit
+    attachments: list[GeminiAttachment] = []
+
+    with tempfile.TemporaryDirectory(prefix=f"{raw_path.stem}-pdf-pages-") as temp_dir:
+        temp_root = Path(temp_dir)
+        for page_index, page in enumerate(reader.pages[:page_limit], start=1):
+            single_page_pdf = temp_root / f"{raw_path.stem}-page-{page_index:03d}.pdf"
+            png_path = temp_root / f"{raw_path.stem}-page-{page_index:03d}.png"
+            writer = PdfWriter()
+            writer.add_page(page)
+            with single_page_pdf.open("wb") as handle:
+                writer.write(handle)
+            result = subprocess.run(
+                [
+                    "sips",
+                    "-s",
+                    "format",
+                    "png",
+                    str(single_page_pdf),
+                    "--out",
+                    str(png_path),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode != 0 or not png_path.exists():
+                stderr = result.stderr.strip() or result.stdout.strip() or "unknown error"
+                message = f"Failed to rasterize PDF page {page_index} for local OCR: {stderr}"
+                raise LocalOcrExecutorError(message)
+            attachments.append(
+                GeminiAttachment(
+                    data=png_path.read_bytes(),
+                    mime_type="image/png",
+                    filename=png_path.name,
+                )
+            )
+
+    warnings: list[str] = []
+    if truncated:
+        warnings.append(f"Only the first {page_limit} PDF pages were sent to local OCR.")
+    return attachments, warnings
+
+
+def _build_local_ocr_attachments(
+    raw_path: Path,
+    mime_type: str,
+) -> tuple[list[GeminiAttachment], list[str]]:
+    if mime_type.startswith("image/"):
+        return (
+            [
+                GeminiAttachment(
+                    data=raw_path.read_bytes(),
+                    mime_type=mime_type,
+                    filename=raw_path.name,
+                )
+            ],
+            [],
+        )
+    if mime_type == "application/pdf":
+        return _render_pdf_pages_to_attachments(raw_path)
+    message = f"Local OCR only supports images or PDFs. Received {mime_type}."
+    raise LocalOcrExecutorError(message)
+
+
+def _load_executor() -> OllamaExecutor:
+    return OllamaExecutor()
+
+
+def _load_gemini_executor() -> GeminiExecutor:
     return GeminiExecutor()
+
+
+def _load_local_ocr_executor() -> LocalOcrExecutor:
+    return LocalOcrExecutor()
+
+
+def _should_try_local_ocr(mime_type: str) -> bool:
+    return mime_type.startswith("image/") or mime_type == "application/pdf"
+
+
+def _extract_with_local_ocr(
+    *,
+    executor: LocalOcrExecutor,
+    artifact: ArtifactInput,
+    raw_path: Path,
+    clarifications: list[ClarificationRecord],
+) -> AcquiredArtifact:
+    mime_type = _detect_mime_type(artifact, raw_path)
+    attachments, warnings = _build_local_ocr_attachments(raw_path, mime_type)
+    acquired = executor.generate_structured(
+        prompt=build_acquisition_prompt(artifact, clarifications),
+        response_model=AcquiredArtifact,
+        system_instruction=build_acquisition_system_instruction(),
+        attachments=attachments,
+    )
+    return acquired.model_copy(
+        update={
+            "artifact_id": artifact.artifact_id,
+            "type": artifact.type,
+            "source_uri": _uri_for_path(raw_path),
+            "warnings": _dedupe_strings([*acquired.warnings, *warnings]),
+        }
+    )
 
 
 def _extract_with_gemini(
@@ -229,7 +376,7 @@ def _extract_with_gemini(
     raw_path: Path,
     clarifications: list[ClarificationRecord],
 ) -> AcquiredArtifact:
-    executor = _load_executor()
+    executor = _load_gemini_executor()
     mime_type = _detect_mime_type(artifact, raw_path)
     acquired = executor.generate_structured(
         stage_name="acquire_content",
@@ -263,7 +410,9 @@ def _persist_normalized_text(job_id: str, artifact: AcquiredArtifact) -> Acquire
     return artifact.model_copy(update={"normalized_text_uri": normalized_uri})
 
 
-def _persist_clarification_note(job_id: str, clarification: ClarificationRecord) -> ClarificationRecord:
+def _persist_clarification_note(
+    job_id: str, clarification: ClarificationRecord
+) -> ClarificationRecord:
     clarifications_dir = _stage_dir(job_id, "clarifications")
     note_path = clarifications_dir / f"clarification-{_slug(clarification.request_id)}.md"
     note_text = f"# Clarification\n\n{clarification.clarification.strip()}\n"
@@ -303,9 +452,7 @@ def _should_auto_accept(
     decision: SupervisorDecision,
 ) -> bool:
     """Return whether low-risk review output should be accepted without another rewrite."""
-    has_high_risk_violation = any(
-        violation.severity == "high" for violation in review.violations
-    )
+    has_high_risk_violation = any(violation.severity == "high" for violation in review.violations)
     return (
         decision.action in {"revise_from_draft", "revise_from_extraction"}
         and critic.recommended_action == "proceed"
@@ -360,16 +507,20 @@ async def acquire_content(input: AcquireContentInput) -> AcquisitionOutput:
     acquisition_dir = _stage_dir(input.job_id, "acquisition")
 
     clarification_records = [
-        _persist_clarification_note(input.job_id, clarification) for clarification in input.clarifications
+        _persist_clarification_note(input.job_id, clarification)
+        for clarification in input.clarifications
     ]
 
-    artifact_map: dict[str, ArtifactInput] = {artifact.artifact_id: artifact for artifact in input.artifacts}
+    artifact_map: dict[str, ArtifactInput] = {
+        artifact.artifact_id: artifact for artifact in input.artifacts
+    }
     for clarification in clarification_records:
         for artifact in clarification.artifact_refs:
             artifact_map.setdefault(artifact.artifact_id, artifact)
 
     acquired_artifacts: list[AcquiredArtifact] = []
     warnings: list[str] = []
+    local_ocr_executor = _load_local_ocr_executor()
 
     for artifact in artifact_map.values():
         source_path = _path_from_uri(artifact.uri)
@@ -383,20 +534,37 @@ async def acquire_content(input: AcquireContentInput) -> AcquisitionOutput:
         source_uri = _uri_for_path(raw_path)
 
         local_result: AcquiredArtifact | None = None
-        gemini_result: AcquiredArtifact | None = None
+        multimodal_result: AcquiredArtifact | None = None
+        mime_type = _detect_mime_type(artifact, raw_path)
         local_text = _read_text_if_available(raw_path)
+        if local_text is None and mime_type == "application/pdf":
+            local_text = _read_pdf_text_if_available(raw_path)
         if local_text:
             local_result = _build_acquired_artifact_from_text(artifact, source_uri, local_text)
 
-        mime_type = _detect_mime_type(artifact, raw_path)
-        if _is_visual_or_binary(artifact, mime_type):
-            gemini_result = _extract_with_gemini(
+        if _should_try_local_ocr(mime_type):
+            try:
+                multimodal_result = _extract_with_local_ocr(
+                    executor=local_ocr_executor,
+                    artifact=artifact,
+                    raw_path=raw_path,
+                    clarifications=clarification_records,
+                )
+            except LocalOcrExecutorError as exc:
+                activity.logger.warning(
+                    "Local OCR unavailable for artifact %s; falling back to Gemini: %s",
+                    artifact.artifact_id,
+                    exc,
+                )
+
+        if multimodal_result is None and _is_visual_or_binary(artifact, mime_type):
+            multimodal_result = _extract_with_gemini(
                 artifact=artifact,
                 raw_path=raw_path,
                 clarifications=clarification_records,
             )
 
-        if local_result is None and gemini_result is None:
+        if local_result is None and multimodal_result is None:
             warnings.append(
                 f"Artifact '{artifact.artifact_id}' could not be normalized as text or multimodal input."
             )
@@ -408,7 +576,12 @@ async def acquire_content(input: AcquireContentInput) -> AcquisitionOutput:
                 source_uri=source_uri,
             )
         else:
-            acquired = _merge_acquired_artifacts(artifact, source_uri, local_result, gemini_result)
+            acquired = _merge_acquired_artifacts(
+                artifact,
+                source_uri,
+                local_result,
+                multimodal_result,
+            )
         acquired_artifacts.append(_persist_normalized_text(input.job_id, acquired))
 
     for clarification in clarification_records:
@@ -536,11 +709,11 @@ async def retrieve_best_practices_passages(
     """Retrieve the most relevant best-practices passages for the draft."""
     activity.logger.info("Retrieve best-practices passages for job %s", input.job_id)
     corpus_text = _load_corpus_text(input.corpus_uri)
-    checksum = _checksum_bytes(corpus_text.encode("utf-8"))
+    executor = _load_executor()
+    checksum = _embedding_cache_checksum(executor, corpus_text)
     corpus_dir = _stage_dir(input.job_id, "corpus")
     cache_path = corpus_dir / f"{checksum}.embeddings.json"
     chunks = _chunk_markdown_by_heading(corpus_text)
-    executor = _load_executor()
 
     if cache_path.exists():
         cached = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -558,7 +731,9 @@ async def retrieve_best_practices_passages(
                 "text": chunk_text,
                 "embedding": embedding,
             }
-            for index, ((title, chunk_text), embedding) in enumerate(zip(chunks, embeddings, strict=False))
+            for index, ((title, chunk_text), embedding) in enumerate(
+                zip(chunks, embeddings, strict=False)
+            )
         ]
         cache_path.write_text(json.dumps({"chunks": chunk_records}, indent=2), encoding="utf-8")
 
@@ -578,7 +753,9 @@ async def retrieve_best_practices_passages(
     )
     selected = ranked[: min(5, len(ranked))]
     review_dir = _stage_dir(input.job_id, "review")
-    _json_write(review_dir / "retrieved-passages.json", [passage.model_dump() for passage in selected])
+    _json_write(
+        review_dir / "retrieved-passages.json", [passage.model_dump() for passage in selected]
+    )
     return selected
 
 
@@ -636,8 +813,7 @@ async def run_supervisor_decision(input: SupervisorDecisionInput) -> SupervisorD
             update={
                 "action": "accept",
                 "reason": (
-                    decision.reason
-                    or "No high-severity best-practices issues remain after review."
+                    decision.reason or "No high-severity best-practices issues remain after review."
                 ),
                 "questions": [],
             }
