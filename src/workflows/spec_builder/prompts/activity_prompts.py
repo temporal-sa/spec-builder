@@ -12,6 +12,7 @@ from src.workflows.spec_builder.custom_types import (
     ClarificationRecord,
     CriticOutput,
     DraftSpecOutput,
+    ImplementationRequestConfig,
     IntentClassificationOutput,
     StructuredExtractionOutput,
 )
@@ -202,6 +203,7 @@ def build_draft_spec_system_instruction() -> str:
 def build_draft_spec_prompt(
     extraction: StructuredExtractionOutput,
     intent: IntentClassificationOutput,
+    implementation_request: ImplementationRequestConfig | None,
     clarifications: list[ClarificationRecord],
     revision_notes: list[str],
     previous_draft: DraftSpecOutput | None,
@@ -224,6 +226,8 @@ Markdown requirements:
 
 Structured JSON requirements:
 - Fill every `StructuredSpec` field.
+- Populate `acceptance_criteria`, `constraints`, `validation_plan`, `non_goals`, and `implementation_notes` with concrete downstream implementation guidance when the evidence supports them.
+- Set `target_sdk` when an implementation request is present or the source clearly names the SDK.
 - `data_contracts` must summarize key typed contracts or payloads.
 - `traceability` must map each important claim to source artifact ids and classify it as `explicit`, `inferred`, or `proposed_extension`.
 - When revising an existing draft, preserve sections that are already correct.
@@ -235,6 +239,9 @@ Extraction:
 
 Intent classification:
 {_json_payload(intent)}
+
+Implementation request:
+{_json_payload(implementation_request) if implementation_request is not None else "null"}
 
 Human clarifications:
 {_clarification_lines(clarifications)}

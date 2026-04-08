@@ -13,7 +13,7 @@ function formatTimestamp(timestamp: string) {
   return new Date(timestamp).toLocaleString();
 }
 
-const FINAL_STATUSES: JobStatus[] = ["completed", "failed", "cancelled"];
+const FINAL_STATUSES: JobStatus[] = ["completed", "needs_review", "failed", "cancelled"];
 
 export function JobsPage({ finalOnly = false }: JobsPageProps) {
   const [jobs, setJobs] = useState<JobSummary[]>([]);
@@ -139,6 +139,7 @@ export function JobsPage({ finalOnly = false }: JobsPageProps) {
               <option value="running">Running</option>
               <option value="waiting_for_human">Waiting</option>
               <option value="completed">Completed</option>
+              <option value="needs_review">Needs Review</option>
               <option value="failed">Failed</option>
               <option value="cancelled">Cancelled</option>
             </select>
@@ -172,7 +173,7 @@ export function JobsPage({ finalOnly = false }: JobsPageProps) {
                   <Link className="primary-button" to={`/jobs/${job.jobId}`}>
                     Open
                   </Link>
-                  {job.status === "completed" ? (
+                  {job.status === "completed" || job.status === "needs_review" ? (
                     <a className="ghost-button" href={api.downloadUrl(job.jobId)}>
                       Download
                     </a>

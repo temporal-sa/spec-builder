@@ -281,6 +281,69 @@ describe("JobDetailPage", () => {
     });
   });
 
+  test("should render nested implementation state when available", async () => {
+    vi.mocked(fetch).mockResolvedValue(
+      jsonResponse(
+        buildDetail({
+          status: "needs_review",
+          currentPhase: "completed",
+          pendingHumanAction: null,
+          canApprove: false,
+          canReject: false,
+          canForceFinalize: false,
+          canCreateRevision: true,
+          canDownload: true,
+          implementation: {
+            enabled: true,
+            request: {
+              sdk: "python",
+              repoOwner: "acme",
+              repoName: "workflow-repo",
+              repoVisibility: "private",
+              defaultBranch: "main",
+              additionalContext: {},
+            },
+            workflowId: "implementation-child-1",
+            status: "needs_review",
+            phase: "awaiting_review",
+            repoUrl: "https://github.com/acme/workflow-repo",
+            defaultBranch: "main",
+            workingBranch: "codex/spec-001",
+            templateId: "python-template",
+            commitSha: "abc123",
+            changedFiles: ["README.md"],
+            codexSummary: "Codex updated the repository.",
+            validationSummary: "Validation failed.",
+            validationChecks: { tests: "failed" },
+            publishStatus: "pushed",
+            artifactUris: { codex_stdout: "file:///tmp/codex.jsonl" },
+          },
+        }),
+      ),
+    );
+
+    render(
+      <MemoryRouter
+        initialEntries={["/jobs/job-1"]}
+        future={{
+          v7_relativeSplatPath: true,
+          v7_startTransition: true,
+        }}
+      >
+        <Routes>
+          <Route path="/jobs/:jobId" element={<JobDetailPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Implementation")).toBeInTheDocument();
+      expect(screen.getByText("implementation-child-1")).toBeInTheDocument();
+      expect(screen.getByText("Codex updated the repository.")).toBeInTheDocument();
+      expect(screen.getByText("README.md")).toBeInTheDocument();
+    });
+  });
+
   test("should allow approving a closed revision into the output folder", async () => {
     const fetchMock = vi.mocked(fetch);
     fetchMock

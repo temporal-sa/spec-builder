@@ -44,6 +44,13 @@ with workflow.unsafe.imports_passed_through():
         TemporalBestPracticesReviewInput,
         TraceabilitySummary,
     )
+    from src.workflows.spec_implementation.custom_types import (
+        ImplementationInput,
+        ImplementationResult,
+    )
+    from src.workflows.spec_implementation.implementation_workflow import (
+        ImplementSpecWithCodexWorkflow,
+    )
     from src.workflows.spec_builder.spec_builder_activities import (
         acquire_content,
         persist_final_outputs,
@@ -144,6 +151,7 @@ class SpecBuilderWorkflow:
             current_supervisor_action=(
                 state.supervisor_decision.action if state.supervisor_decision else None
             ),
+            implementation_workflow_id=state.implementation_workflow_id,
             final_status=state.final_result.status if state.final_result else None,
         )
 
@@ -480,20 +488,108 @@ class SpecBuilderWorkflow:
             ),
             start_to_close_timeout=timedelta(minutes=5),
         )
+        state.artifact_uris.update(persisted.artifact_uris)
+        if input.implementation_request is None:
+            result = SpecBuilderResult(
+                job_id=input.job_id,
+                status="completed",
+                markdown_spec=state.draft.markdown_spec,
+                structured_spec=state.draft.structured_spec,
+                best_practices_review=state.best_practices_review,
+                open_questions=state.open_questions,
+                warnings=state.warnings,
+                artifact_uris=state.artifact_uris,
+                implementation_workflow_id=state.implementation_workflow_id,
+                implementation_result=state.implementation_result,
+            )
+            state.phase = "completed"
+            state.final_result = result
+            return result
+
+        implementation_input = self._build_implementation_input(input)
+        child_workflow_id = (
+            state.implementation_workflow_id
+            or f"{workflow.info().workflow_id}-implementation"
+        )
+        state.phase = "implementation"
+        child_handle = await workflow.start_child_workflow(
+            ImplementSpecWithCodexWorkflow.run,
+            implementation_input,
+            id=child_workflow_id,
+            task_queue=SPEC_BUILDER_TASK_QUEUE,
+            parent_close_policy=ParentClosePolicy.TERMINATE,
+            result_type=ImplementationResult,
+        )
+        state.implementation_workflow_id = child_handle.id
+
+        await workflow.wait_condition(
+            lambda: self._ensure_state().canceled or child_handle.done(),
+        )
+        if state.canceled:
+            child_handle.cancel()
+            return self._result_from_state(
+                status="cancelled",
+                extra_warning=self.state.cancel_reason or "Submission canceled.",
+            )
+
+        state.implementation_result = await child_handle
+        final_status = (
+            "completed"
+            if state.implementation_result.status == "succeeded"
+            else "needs_review"
+            if state.implementation_result.status == "needs_review"
+            else "cancelled"
+            if state.implementation_result.status == "cancelled"
+            else "failed"
+        )
         result = SpecBuilderResult(
             job_id=input.job_id,
-            status="completed",
+            status=final_status,
             markdown_spec=state.draft.markdown_spec,
             structured_spec=state.draft.structured_spec,
             best_practices_review=state.best_practices_review,
             open_questions=state.open_questions,
             warnings=state.warnings,
-            artifact_uris={**state.artifact_uris, **persisted.artifact_uris},
+            artifact_uris=state.artifact_uris,
+            implementation_workflow_id=state.implementation_workflow_id,
+            implementation_result=state.implementation_result,
         )
-        state.phase = "completed"
+        if final_status == "completed":
+            state.phase = "completed"
+        elif final_status == "cancelled":
+            state.phase = "cancelled"
+        elif final_status == "failed":
+            state.phase = "failed"
+        else:
+            state.phase = "completed"
         state.final_result = result
-        state.artifact_uris.update(persisted.artifact_uris)
         return result
+
+    def _build_implementation_input(self, input: SpecBuilderInput) -> ImplementationInput:
+        state = self._ensure_state()
+        if state.draft is None or input.implementation_request is None:
+            raise RuntimeError("Cannot build implementation input without an approved draft request.")
+        structured_spec = state.draft.structured_spec
+        return ImplementationInput(
+            spec_id=input.job_id,
+            spec_version=str(state.draft.draft_version),
+            sdk=structured_spec.target_sdk or input.implementation_request.sdk,
+            objective=structured_spec.objective,
+            acceptance_criteria=structured_spec.acceptance_criteria,
+            constraints=structured_spec.constraints,
+            validation_plan=structured_spec.validation_plan,
+            non_goals=structured_spec.non_goals,
+            implementation_notes=structured_spec.implementation_notes,
+            markdown_spec=state.draft.markdown_spec,
+            structured_spec=structured_spec.model_dump(mode="json", by_alias=True),
+            repo_owner=input.implementation_request.repo_owner,
+            repo_name=input.implementation_request.repo_name,
+            repo_visibility=input.implementation_request.repo_visibility,
+            default_branch=input.implementation_request.default_branch,
+            working_branch=input.implementation_request.working_branch,
+            template_override=input.implementation_request.template_override,
+            additional_context=input.implementation_request.additional_context,
+        )
 
     def _result_from_state(
         self,
@@ -514,6 +610,8 @@ class SpecBuilderWorkflow:
             open_questions=state.open_questions,
             warnings=warnings,
             artifact_uris=state.artifact_uris,
+            implementation_workflow_id=state.implementation_workflow_id,
+            implementation_result=state.implementation_result,
         )
         state.final_result = result
         if status == "failed":
@@ -673,6 +771,7 @@ class SpecBuilderWorkflow:
                         job_id=input.job_id,
                         extraction=self.state.extraction,
                         intent=self.state.intent,
+                        implementation_request=input.implementation_request,
                         clarifications=self.state.clarifications,
                         revision_notes=self.state.revision_notes,
                         previous_draft=self.state.previous_draft,

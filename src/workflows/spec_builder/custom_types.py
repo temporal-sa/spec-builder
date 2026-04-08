@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 SPEC_BUILDER_TASK_QUEUE = "spec-builder-task-queue"
 
@@ -20,6 +20,7 @@ WorkflowPhase = Literal[
     "draft",
     "best_practices_review",
     "supervisor",
+    "implementation",
     "waiting_for_human",
     "waiting_for_approval",
     "completed",
@@ -61,13 +62,18 @@ FactClassification = Literal["explicit", "inferred"]
 TraceabilityClassification = Literal["explicit", "inferred", "proposed_extension"]
 ReviewSeverity = Literal["high", "medium", "low"]
 BestPracticesVerdict = Literal["pass", "pass_with_warnings", "revise"]
+SdkTarget = Literal["python", "typescript", "go", "java"]
+RepoVisibility = Literal["private", "internal", "public"]
 SupervisorAction = Literal[
     "accept",
     "revise_from_extraction",
     "revise_from_draft",
     "ask_human",
 ]
-FinalStatus = Literal["completed", "needs_clarification", "failed", "cancelled"]
+FinalStatus = Literal["completed", "needs_clarification", "needs_review", "failed", "cancelled"]
+
+if TYPE_CHECKING:
+    from src.workflows.spec_implementation.custom_types import ImplementationResult
 
 
 class StrictModel(BaseModel):
@@ -94,6 +100,45 @@ class SpecBuilderOptions(StrictModel):
     max_draft_restarts: int = Field(default=2, ge=0)
     require_human_approval: bool = False
     best_practices_corpus_uri: str | None = None
+
+
+class ImplementationRequestConfig(StrictModel):
+    """Repository and runtime configuration for post-approval implementation."""
+
+    sdk: SdkTarget
+    repo_owner: str = Field(
+        validation_alias=AliasChoices("repo_owner", "repoOwner"),
+        serialization_alias="repoOwner",
+    )
+    repo_name: str = Field(
+        validation_alias=AliasChoices("repo_name", "repoName"),
+        serialization_alias="repoName",
+    )
+    repo_visibility: RepoVisibility = Field(
+        default="private",
+        validation_alias=AliasChoices("repo_visibility", "repoVisibility"),
+        serialization_alias="repoVisibility",
+    )
+    default_branch: str = Field(
+        default="main",
+        validation_alias=AliasChoices("default_branch", "defaultBranch"),
+        serialization_alias="defaultBranch",
+    )
+    working_branch: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("working_branch", "workingBranch"),
+        serialization_alias="workingBranch",
+    )
+    template_override: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("template_override", "templateOverride"),
+        serialization_alias="templateOverride",
+    )
+    additional_context: dict[str, str] = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices("additional_context", "additionalContext"),
+        serialization_alias="additionalContext",
+    )
 
 
 class VisualElement(StrictModel):
@@ -217,6 +262,12 @@ class StructuredSpec(StrictModel):
     scope: list[str]
     components: list[StructuredSpecComponent]
     execution_flow: list[str]
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+    validation_plan: list[str] = Field(default_factory=list)
+    non_goals: list[str] = Field(default_factory=list)
+    implementation_notes: list[str] = Field(default_factory=list)
+    target_sdk: SdkTarget | None = None
     data_contracts: list[dict[str, Any]] = Field(default_factory=list)
     error_handling: list[str] = Field(default_factory=list)
     observability: list[str] = Field(default_factory=list)
@@ -284,6 +335,8 @@ class SpecBuilderResult(StrictModel):
     open_questions: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     artifact_uris: dict[str, str] = Field(default_factory=dict)
+    implementation_workflow_id: str | None = None
+    implementation_result: ImplementationResult | None = None
 
 
 class DraftMetadata(StrictModel):
@@ -341,6 +394,8 @@ class SpecBuilderState(StrictModel):
     force_finalize_reason: str | None = None
     canceled: bool = False
     cancel_reason: str | None = None
+    implementation_workflow_id: str | None = None
+    implementation_result: ImplementationResult | None = None
     final_result: SpecBuilderResult | None = None
 
 
@@ -360,6 +415,7 @@ class SpecBuilderStatus(StrictModel):
     artifact_uris: dict[str, str] = Field(default_factory=dict)
     current_draft_metadata: DraftMetadata | None = None
     current_supervisor_action: SupervisorAction | None = None
+    implementation_workflow_id: str | None = None
     final_status: FinalStatus | None = None
 
 
@@ -449,6 +505,7 @@ class DraftSpecInput(StrictModel):
     job_id: str
     extraction: StructuredExtractionOutput
     intent: IntentClassificationOutput
+    implementation_request: ImplementationRequestConfig | None = None
     clarifications: list[ClarificationRecord] = Field(default_factory=list)
     revision_notes: list[str] = Field(default_factory=list)
     previous_draft: DraftSpecOutput | None = None
@@ -508,8 +565,12 @@ class SpecBuilderInput(StrictModel):
     output_targets: list[OutputTarget]
     output_directory: str
     options: SpecBuilderOptions = Field(default_factory=SpecBuilderOptions)
+    implementation_request: ImplementationRequestConfig | None = None
     resume_state: SpecBuilderState | None = None
 
 
-SpecBuilderState.model_rebuild()
+from src.workflows.spec_implementation.custom_types import ImplementationResult
+
+SpecBuilderResult.model_rebuild(_types_namespace={"ImplementationResult": ImplementationResult})
+SpecBuilderState.model_rebuild(_types_namespace={"ImplementationResult": ImplementationResult})
 SpecBuilderInput.model_rebuild()

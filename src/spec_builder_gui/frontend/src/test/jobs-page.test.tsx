@@ -71,6 +71,42 @@ describe("JobsPage", () => {
     expect(screen.queryByText("Live Draft")).not.toBeInTheDocument();
   });
 
+  test("should treat needs review as a final job status", async () => {
+    vi.mocked(fetch).mockResolvedValue(
+      jsonResponse({
+        items: [
+          {
+            jobId: "job-review",
+            workflowId: "workflow-review",
+            projectName: "Needs Review",
+            status: "needs_review",
+            currentPhase: "completed",
+            iteration: 1,
+            createdAt: "2026-04-01T10:00:00Z",
+            updatedAt: "2026-04-01T10:10:00Z",
+          },
+        ],
+        total: 1,
+      }),
+    );
+
+    render(
+      <MemoryRouter
+        future={{
+          v7_relativeSplatPath: true,
+          v7_startTransition: true,
+        }}
+      >
+        <JobsPage finalOnly />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Needs Review")).toBeInTheDocument();
+      expect(screen.getAllByText(/needs review/i).length).toBeGreaterThan(0);
+    });
+  });
+
   test("should issue a filtered job request after search input changes", async () => {
     const fetchMock = vi.mocked(fetch);
     fetchMock.mockResolvedValue(

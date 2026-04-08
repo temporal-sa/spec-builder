@@ -5,6 +5,7 @@ const STATUS_LABELS: Record<JobStatus, string> = {
   running: "Running",
   waiting_for_human: "Waiting",
   completed: "Completed",
+  needs_review: "Needs Review",
   failed: "Failed",
   cancelled: "Cancelled",
 };

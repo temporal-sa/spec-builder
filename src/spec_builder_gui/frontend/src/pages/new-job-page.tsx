@@ -14,6 +14,26 @@ type LocalUploadItem = {
 };
 
 const ACCEPTED_FILE_TYPES = ".pdf,.png,.jpg,.jpeg,.webp";
+const DEFAULT_IMPLEMENTATION_CONTEXT = "";
+
+function parseAdditionalContext(raw: string): Record<string, string> {
+  return raw
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .reduce<Record<string, string>>((accumulator, line) => {
+      const separatorIndex = line.indexOf("=");
+      if (separatorIndex <= 0) {
+        return accumulator;
+      }
+      const key = line.slice(0, separatorIndex).trim();
+      const value = line.slice(separatorIndex + 1).trim();
+      if (key && value) {
+        accumulator[key] = value;
+      }
+      return accumulator;
+    }, {});
+}
 
 export function NewJobPage() {
   const navigate = useNavigate();
@@ -21,6 +41,15 @@ export function NewJobPage() {
   const [userIntent, setUserIntent] = useState("");
   const [outputDirectory, setOutputDirectory] = useState("");
   const [requireHumanApproval, setRequireHumanApproval] = useState(true);
+  const [launchImplementation, setLaunchImplementation] = useState(false);
+  const [implementationSdk, setImplementationSdk] = useState<"python" | "typescript" | "go" | "java">("python");
+  const [repoOwner, setRepoOwner] = useState("");
+  const [repoName, setRepoName] = useState("");
+  const [repoVisibility, setRepoVisibility] = useState<"private" | "internal" | "public">("private");
+  const [defaultBranch, setDefaultBranch] = useState("main");
+  const [workingBranch, setWorkingBranch] = useState("");
+  const [templateOverride, setTemplateOverride] = useState("");
+  const [additionalContext, setAdditionalContext] = useState(DEFAULT_IMPLEMENTATION_CONTEXT);
   const [uploads, setUploads] = useState<LocalUploadItem[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
   const [submitPending, setSubmitPending] = useState(false);
@@ -115,6 +144,16 @@ export function NewJobPage() {
       setFormError("Upload at least one supported artifact before submitting.");
       return;
     }
+    if (launchImplementation) {
+      if (!repoOwner.trim() || !repoName.trim()) {
+        setFormError("Repo owner and repo name are required when implementation is enabled.");
+        return;
+      }
+      if (!defaultBranch.trim()) {
+        setFormError("Default branch is required when implementation is enabled.");
+        return;
+      }
+    }
     setSubmitPending(true);
     setFormError(null);
     try {
@@ -125,6 +164,18 @@ export function NewJobPage() {
         userIntent: userIntent.trim() || undefined,
         requireHumanApproval,
         outputTargets: ["markdown_spec", "structured_json"],
+        implementationRequest: launchImplementation
+          ? {
+              sdk: implementationSdk,
+              repoOwner: repoOwner.trim(),
+              repoName: repoName.trim(),
+              repoVisibility,
+              defaultBranch: defaultBranch.trim(),
+              workingBranch: workingBranch.trim() || undefined,
+              templateOverride: templateOverride.trim() || undefined,
+              additionalContext: parseAdditionalContext(additionalContext),
+            }
+          : undefined,
       });
       startTransition(() => {
         navigate(`/jobs/${created.jobId}`);
@@ -219,6 +270,112 @@ export function NewJobPage() {
             />
             <span>Require human approval before the workflow finalizes output.</span>
           </label>
+
+          <label className="toggle-row">
+            <input
+              type="checkbox"
+              checked={launchImplementation}
+              onChange={(event) => setLaunchImplementation(event.target.checked)}
+            />
+            <span>Launch implementation after the approved spec is frozen.</span>
+          </label>
+
+          {launchImplementation ? (
+            <>
+              <div className="section-heading">
+                <h2>Implementation Target</h2>
+                <p>These settings are passed to the post-approval GitHub + Codex child workflow.</p>
+              </div>
+
+              <label className="field">
+                <span>SDK</span>
+                <select
+                  value={implementationSdk}
+                  onChange={(event) =>
+                    setImplementationSdk(
+                      event.target.value as "python" | "typescript" | "go" | "java",
+                    )
+                  }
+                >
+                  <option value="python">Python</option>
+                  <option value="typescript">TypeScript</option>
+                  <option value="go">Go</option>
+                  <option value="java">Java</option>
+                </select>
+              </label>
+
+              <label className="field">
+                <span>Repo Owner</span>
+                <input
+                  value={repoOwner}
+                  onChange={(event) => setRepoOwner(event.target.value)}
+                  placeholder="acme"
+                />
+              </label>
+
+              <label className="field">
+                <span>Repo Name</span>
+                <input
+                  value={repoName}
+                  onChange={(event) => setRepoName(event.target.value)}
+                  placeholder="playlist-transfer"
+                />
+              </label>
+
+              <label className="field">
+                <span>Visibility</span>
+                <select
+                  value={repoVisibility}
+                  onChange={(event) =>
+                    setRepoVisibility(
+                      event.target.value as "private" | "internal" | "public",
+                    )
+                  }
+                >
+                  <option value="private">Private</option>
+                  <option value="internal">Internal</option>
+                  <option value="public">Public</option>
+                </select>
+              </label>
+
+              <label className="field">
+                <span>Default Branch</span>
+                <input
+                  value={defaultBranch}
+                  onChange={(event) => setDefaultBranch(event.target.value)}
+                  placeholder="main"
+                />
+              </label>
+
+              <label className="field">
+                <span>Working Branch</span>
+                <input
+                  value={workingBranch}
+                  onChange={(event) => setWorkingBranch(event.target.value)}
+                  placeholder="Optional: leave blank to let the workflow generate one."
+                />
+              </label>
+
+              <label className="field">
+                <span>Template Override</span>
+                <input
+                  value={templateOverride}
+                  onChange={(event) => setTemplateOverride(event.target.value)}
+                  placeholder="Optional: template id or owner/repo override."
+                />
+              </label>
+
+              <label className="field">
+                <span>Additional Context</span>
+                <textarea
+                  value={additionalContext}
+                  onChange={(event) => setAdditionalContext(event.target.value)}
+                  rows={4}
+                  placeholder="Optional key=value lines, one per line."
+                />
+              </label>
+            </>
+          ) : null}
 
           {formError ? <p className="inline-error">{formError}</p> : null}
 

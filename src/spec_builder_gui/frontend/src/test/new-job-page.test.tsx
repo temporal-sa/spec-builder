@@ -95,4 +95,89 @@ describe("NewJobPage", () => {
     expect(screen.queryByText("brief.pdf")).not.toBeInTheDocument();
     expect(screen.getByText("diagram.png")).toBeInTheDocument();
   });
+
+  test("should include implementation settings when the launch option is enabled", async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse({
+          artifactId: "artifact-1",
+          filename: "brief.pdf",
+          mimeType: "application/pdf",
+          sizeBytes: 1000,
+          kind: "pdf",
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          jobId: "job-1",
+          workflowId: "workflow-1",
+          status: "queued",
+          createdAt: "2026-04-08T10:00:00Z",
+        }),
+      );
+
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter
+        initialEntries={["/"]}
+        future={{
+          v7_relativeSplatPath: true,
+          v7_startTransition: true,
+        }}
+      >
+        <Routes>
+          <Route path="/" element={<NewJobPage />} />
+          <Route path="/jobs/:jobId" element={<div>detail</div>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await user.type(screen.getByLabelText(/project name/i), "Implementation Job");
+    await user.type(screen.getByLabelText(/output directory/i), "/tmp/out");
+    await user.upload(
+      screen.getByLabelText(/artifacts/i),
+      new File(["pdf"], "brief.pdf", { type: "application/pdf" }),
+    );
+    await waitFor(() => {
+      expect(screen.getByText("brief.pdf")).toBeInTheDocument();
+    });
+
+    await user.click(
+      screen.getByRole("checkbox", { name: /launch implementation after the approved spec is frozen/i }),
+    );
+    await user.type(screen.getByLabelText(/repo owner/i), "acme");
+    await user.type(screen.getByLabelText(/repo name/i), "workflow-repo");
+    await user.clear(screen.getByLabelText(/default branch/i));
+    await user.type(screen.getByLabelText(/default branch/i), "main");
+    await user.type(screen.getByLabelText(/additional context/i), "ticket=PLAT-123");
+
+    await user.click(screen.getByRole("button", { name: /launch spec workflow/i }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/jobs",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          projectName: "Implementation Job",
+          outputDirectory: "/tmp/out",
+          artifactIds: ["artifact-1"],
+          requireHumanApproval: true,
+          outputTargets: ["markdown_spec", "structured_json"],
+          implementationRequest: {
+            sdk: "python",
+            repoOwner: "acme",
+            repoName: "workflow-repo",
+            repoVisibility: "private",
+            defaultBranch: "main",
+            additionalContext: { ticket: "PLAT-123" },
+          },
+        }),
+      }),
+    );
+  });
 });

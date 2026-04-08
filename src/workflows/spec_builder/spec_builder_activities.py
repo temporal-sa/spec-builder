@@ -488,6 +488,7 @@ async def run_draft_spec(input: DraftSpecInput) -> DraftSpecOutput:
         prompt=build_draft_spec_prompt(
             input.extraction,
             input.intent,
+            input.implementation_request,
             input.clarifications,
             input.revision_notes,
             input.previous_draft,
@@ -510,6 +511,23 @@ async def run_draft_spec(input: DraftSpecInput) -> DraftSpecOutput:
             "open_questions": _dedupe_strings(open_questions),
             "summary": summary,
             "draft_version": max(draft.draft_version, next_draft_version),
+            "structured_spec": draft.structured_spec.model_copy(
+                update={
+                    "target_sdk": (
+                        draft.structured_spec.target_sdk
+                        or (input.implementation_request.sdk if input.implementation_request else None)
+                    ),
+                    "acceptance_criteria": _dedupe_strings(
+                        draft.structured_spec.acceptance_criteria
+                    ),
+                    "constraints": _dedupe_strings(draft.structured_spec.constraints),
+                    "validation_plan": _dedupe_strings(draft.structured_spec.validation_plan),
+                    "non_goals": _dedupe_strings(draft.structured_spec.non_goals),
+                    "implementation_notes": _dedupe_strings(
+                        draft.structured_spec.implementation_notes
+                    ),
+                }
+            ),
         }
     )
     drafts_dir = _stage_dir(input.job_id, "drafts")

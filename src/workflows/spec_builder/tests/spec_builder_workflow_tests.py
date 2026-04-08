@@ -32,6 +32,7 @@ from src.workflows.spec_builder.custom_types import (
     DraftSpecInput,
     DraftSpecOutput,
     ForceFinalizeDraftInput,
+    ImplementationRequestConfig,
     IntentClassificationOutput,
     PersistFinalOutputsInput,
     PersistFinalOutputsOutput,
@@ -54,6 +55,26 @@ from src.workflows.spec_builder.custom_types import (
     SupervisorDecisionInput,
     TemporalBestPracticesReviewInput,
     TraceabilityEntry,
+)
+from src.workflows.spec_implementation.custom_types import (
+    CodexRunResult,
+    CreateRepoFromTemplateInput,
+    ImplementationResult,
+    PrepareWorkspaceInput,
+    PrepareWorkspaceOutput,
+    PublishBranchInput,
+    PublishBranchOutput,
+    RepoDescriptor,
+    RunCodexInWorkspaceInput,
+    RunValidationInput,
+    TemplateSelection,
+    ValidationCommand,
+    ValidationResult,
+    WriteSpecArtifactsInput,
+    WriteSpecArtifactsOutput,
+)
+from src.workflows.spec_implementation.implementation_workflow import (
+    ImplementSpecWithCodexWorkflow,
 )
 from src.workflows.spec_builder.spec_builder_workflow import SpecBuilderWorkflow
 from src.workflows.spec_builder.temporal_best_practices_review_workflow import (
@@ -402,6 +423,102 @@ def build_mock_activities(
     ], counters
 
 
+def build_implementation_mock_activities(
+    scenario: str,
+) -> tuple[list[Callable[..., object]], dict[str, int]]:
+    """Build mocked child workflow activities for parent integration tests."""
+    counters = {
+        "resolve_template": 0,
+        "create_repo_from_template": 0,
+        "prepare_workspace": 0,
+        "write_spec_artifacts": 0,
+        "run_codex_in_workspace": 0,
+        "run_validation": 0,
+        "publish_branch": 0,
+    }
+
+    @activity.defn(name="resolve_template")
+    async def resolve_template(_input) -> TemplateSelection:
+        counters["resolve_template"] += 1
+        return TemplateSelection(
+            sdk="python",
+            template_id="python-template",
+            template_repo_full_name="acme/python-template",
+            template_repo_url="https://github.com/acme/python-template",
+            template_version="main",
+            validation_commands=[ValidationCommand(name="tests", command="uv run poe test")],
+        )
+
+    @activity.defn(name="create_repo_from_template")
+    async def create_repo_from_template(_input: CreateRepoFromTemplateInput) -> RepoDescriptor:
+        counters["create_repo_from_template"] += 1
+        return RepoDescriptor(
+            repo_owner="acme",
+            repo_name="workflow-repo",
+            repo_url="https://github.com/acme/workflow-repo",
+            clone_url="https://github.com/acme/workflow-repo.git",
+            default_branch="main",
+            working_branch="codex/spec-builder",
+        )
+
+    @activity.defn(name="prepare_workspace")
+    async def prepare_workspace(_input: PrepareWorkspaceInput) -> PrepareWorkspaceOutput:
+        counters["prepare_workspace"] += 1
+        return PrepareWorkspaceOutput(workspace_path="/tmp/workspace")
+
+    @activity.defn(name="write_spec_artifacts")
+    async def write_spec_artifacts(_input: WriteSpecArtifactsInput) -> WriteSpecArtifactsOutput:
+        counters["write_spec_artifacts"] += 1
+        return WriteSpecArtifactsOutput(artifact_uris={"spec_markdown": "file:///tmp/SPEC.md"})
+
+    @activity.defn(name="run_codex_in_workspace")
+    async def run_codex_in_workspace(_input: RunCodexInWorkspaceInput) -> CodexRunResult:
+        counters["run_codex_in_workspace"] += 1
+        return CodexRunResult(
+            success=True,
+            summary="Codex updated the repository.",
+            changed_files=["README.md"],
+            artifact_uris={"codex_stdout": "file:///tmp/codex.jsonl"},
+        )
+
+    @activity.defn(name="run_validation")
+    async def run_validation(_input: RunValidationInput) -> ValidationResult:
+        counters["run_validation"] += 1
+        if scenario == "implementation_needs_review":
+            return ValidationResult(
+                passed=False,
+                checks={"tests": "failed"},
+                summary="Validation failed.",
+                artifact_uris={"validation_summary": "file:///tmp/validation.log"},
+            )
+        return ValidationResult(
+            passed=True,
+            checks={"tests": "passed"},
+            summary="Validation passed.",
+            artifact_uris={"validation_summary": "file:///tmp/validation.log"},
+        )
+
+    @activity.defn(name="publish_branch")
+    async def publish_branch(_input: PublishBranchInput) -> PublishBranchOutput:
+        counters["publish_branch"] += 1
+        return PublishBranchOutput(
+            publish_status="pushed",
+            commit_sha="abc123",
+            changed_files=["README.md"],
+            artifact_uris={"publish_stdout": "file:///tmp/publish.log"},
+        )
+
+    return [
+        resolve_template,
+        create_repo_from_template,
+        prepare_workspace,
+        write_spec_artifacts,
+        run_codex_in_workspace,
+        run_validation,
+        publish_branch,
+    ], counters
+
+
 async def wait_for_status(
     handle,
     predicate: Callable[[SpecBuilderStatus], bool],
@@ -431,6 +548,7 @@ class TestSpecBuilderWorkflow:
         tmp_path,
         *,
         require_human_approval: bool = False,
+        implementation_request: ImplementationRequestConfig | None = None,
     ) -> SpecBuilderInput:
         """Build a workflow input fixture."""
         artifact_path = tmp_path / "input.md"
@@ -451,6 +569,7 @@ class TestSpecBuilderWorkflow:
             options=SpecBuilderOptions(
                 require_human_approval=require_human_approval,
             ),
+            implementation_request=implementation_request,
         )
 
     @asynccontextmanager
@@ -462,16 +581,24 @@ class TestSpecBuilderWorkflow:
         input_data: SpecBuilderInput,
         *,
         worker_interceptors: Sequence[Interceptor] = (),
+        implementation_scenario: str | None = None,
     ):
         """Start a worker and workflow for one scenario."""
         activities, counters = build_mock_activities(scenario)
+        workflows = [
+            SpecBuilderWorkflow,
+            TemporalBestPracticesReviewWorkflow,
+        ]
+        if implementation_scenario is not None:
+            implementation_activities, _implementation_counters = build_implementation_mock_activities(
+                implementation_scenario
+            )
+            activities = [*activities, *implementation_activities]
+            workflows.append(ImplementSpecWithCodexWorkflow)
         async with Worker(
             client,
             task_queue=task_queue,
-            workflows=[
-                SpecBuilderWorkflow,
-                TemporalBestPracticesReviewWorkflow,
-            ],
+            workflows=workflows,
             activities=activities,
             interceptors=worker_interceptors,
         ):
@@ -839,3 +966,102 @@ class TestSpecBuilderWorkflow:
 
             assert result.status == "cancelled"
             assert counters["persist"] == 0
+
+    @pytest.mark.asyncio
+    async def test_should_launch_implementation_child_and_embed_result_when_requested(
+        self,
+        client: Client,
+        task_queue: str,
+        tmp_path,
+    ) -> None:
+        async with self.run_scenario(
+            client,
+            task_queue,
+            "happy_path",
+            self.build_input(
+                tmp_path,
+                implementation_request=ImplementationRequestConfig(
+                    sdk="python",
+                    repo_owner="acme",
+                    repo_name="workflow-repo",
+                    repo_visibility="private",
+                    default_branch="main",
+                ),
+            ),
+            implementation_scenario="implementation_success",
+        ) as (_counters, handle):
+            result = await handle.result()
+
+            assert result.status == "completed"
+            assert result.implementation_workflow_id is not None
+            assert result.implementation_result is not None
+            assert result.implementation_result.status == "succeeded"
+            assert result.implementation_result.publish_status == "pushed"
+
+    @pytest.mark.asyncio
+    async def test_should_wait_for_approval_before_launching_implementation_child(
+        self,
+        client: Client,
+        task_queue: str,
+        tmp_path,
+    ) -> None:
+        async with self.run_scenario(
+            client,
+            task_queue,
+            "approval",
+            self.build_input(
+                tmp_path,
+                require_human_approval=True,
+                implementation_request=ImplementationRequestConfig(
+                    sdk="python",
+                    repo_owner="acme",
+                    repo_name="workflow-repo",
+                    repo_visibility="private",
+                    default_branch="main",
+                ),
+            ),
+            implementation_scenario="implementation_success",
+        ) as (_counters, handle):
+            status = await wait_for_status(
+                handle,
+                lambda current: current.pending_human_action == "approval",
+            )
+            assert status.implementation_workflow_id is None
+
+            await handle.signal(
+                SpecBuilderWorkflow.approve_draft,
+                ApproveDraftInput(request_id="approval-implementation", reviewer_note="Ship it."),
+            )
+            result = await handle.result()
+
+            assert result.status == "completed"
+            assert result.implementation_workflow_id is not None
+
+    @pytest.mark.asyncio
+    async def test_should_surface_needs_review_when_child_validation_fails(
+        self,
+        client: Client,
+        task_queue: str,
+        tmp_path,
+    ) -> None:
+        async with self.run_scenario(
+            client,
+            task_queue,
+            "happy_path",
+            self.build_input(
+                tmp_path,
+                implementation_request=ImplementationRequestConfig(
+                    sdk="python",
+                    repo_owner="acme",
+                    repo_name="workflow-repo",
+                    repo_visibility="private",
+                    default_branch="main",
+                ),
+            ),
+            implementation_scenario="implementation_needs_review",
+        ) as (_counters, handle):
+            result = await handle.result()
+
+            assert result.status == "needs_review"
+            assert result.implementation_result is not None
+            assert result.implementation_result.status == "needs_review"

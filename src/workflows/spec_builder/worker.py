@@ -9,6 +9,12 @@ from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.worker import Worker
 
 from src.workflows.spec_builder.custom_types import SPEC_BUILDER_TASK_QUEUE
+from src.workflows.spec_implementation.implementation_activities import (
+    SPEC_IMPLEMENTATION_ACTIVITIES,
+)
+from src.workflows.spec_implementation.implementation_workflow import (
+    ImplementSpecWithCodexWorkflow,
+)
 from src.workflows.spec_builder.spec_builder_activities import SPEC_BUILDER_ACTIVITIES
 from src.workflows.spec_builder.spec_builder_workflow import SpecBuilderWorkflow
 from src.workflows.spec_builder.temporal_best_practices_review_workflow import (
@@ -18,7 +24,10 @@ from src.workflows.spec_builder.temporal_best_practices_review_workflow import (
 SPEC_BUILDER_WORKFLOWS = [
     SpecBuilderWorkflow,
     TemporalBestPracticesReviewWorkflow,
+    ImplementSpecWithCodexWorkflow,
 ]
+
+REGISTERED_ACTIVITIES = [*SPEC_BUILDER_ACTIVITIES, *SPEC_IMPLEMENTATION_ACTIVITIES]
 
 
 def build_worker(client: Client) -> Worker:
@@ -27,7 +36,7 @@ def build_worker(client: Client) -> Worker:
         client,
         task_queue=SPEC_BUILDER_TASK_QUEUE,
         workflows=SPEC_BUILDER_WORKFLOWS,
-        activities=SPEC_BUILDER_ACTIVITIES,
+        activities=REGISTERED_ACTIVITIES,
     )
 
 

@@ -24,6 +24,7 @@ from src.spec_builder_gui.api_models import (
     CreateRevisionRequest,
     CreateRevisionResponse,
     GuiJobStatus,
+    ImplementationState,
     JobDetail,
     JobSummary,
     ListJobsResponse,
@@ -56,6 +57,13 @@ from src.workflows.spec_builder.custom_types import (
     TraceabilitySummary,
 )
 from src.workflows.spec_builder.spec_builder_workflow import SpecBuilderWorkflow
+from src.workflows.spec_implementation.custom_types import (
+    ImplementationResult,
+    ImplementationWorkflowStatus,
+)
+from src.workflows.spec_implementation.implementation_workflow import (
+    ImplementSpecWithCodexWorkflow,
+)
 
 MAX_FILE_COUNT = 20
 MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024
@@ -96,7 +104,7 @@ ALLOWED_UPLOADS = {
     ".webp": ("image", "image", {"image/webp"}),
 }
 ACTIVE_JOB_STATUSES = {"queued", "running", "waiting_for_human"}
-CLOSED_JOB_STATUSES = {"completed", "failed", "cancelled"}
+CLOSED_JOB_STATUSES = {"completed", "needs_review", "failed", "cancelled"}
 
 
 def utc_now() -> datetime:
@@ -148,6 +156,20 @@ class LiveWorkflowSnapshot:
         return self.workflow_status != WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING
 
 
+@dataclass(slots=True)
+class LiveImplementationSnapshot:
+    """Live or terminal snapshot returned by the implementation child workflow."""
+
+    workflow_status: int
+    status: ImplementationWorkflowStatus | None = None
+    result: ImplementationResult | None = None
+
+    @property
+    def is_closed(self) -> bool:
+        """Return whether the child workflow is closed in Temporal."""
+        return self.workflow_status != WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING
+
+
 class TemporalGateway(Protocol):
     """Protocol for Temporal-backed workflow operations used by the GUI service."""
 
@@ -160,6 +182,11 @@ class TemporalGateway(Protocol):
     ) -> StartedWorkflow: ...
 
     async def fetch_snapshot(self, workflow_id: str) -> LiveWorkflowSnapshot: ...
+
+    async def fetch_implementation_snapshot(
+        self,
+        workflow_id: str,
+    ) -> LiveImplementationSnapshot: ...
 
     async def approve(self, workflow_id: str, *, reviewer_note: str | None) -> None: ...
 
@@ -224,6 +251,27 @@ class TemporalSpecBuilderGateway:
         return LiveWorkflowSnapshot(
             workflow_status=workflow_status,
             result=SpecBuilderResult.model_validate(await handle.result()),
+        )
+
+    async def fetch_implementation_snapshot(
+        self,
+        workflow_id: str,
+    ) -> LiveImplementationSnapshot:
+        """Fetch the current live or terminal implementation child snapshot."""
+        handle = self.client.get_workflow_handle(workflow_id, result_type=ImplementationResult)
+        description = await handle.describe()
+        workflow_status = description.raw_description.workflow_execution_info.status
+        if workflow_status == WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING:
+            status = ImplementationWorkflowStatus.model_validate(
+                await handle.query(ImplementSpecWithCodexWorkflow.get_status)
+            )
+            return LiveImplementationSnapshot(
+                workflow_status=workflow_status,
+                status=status,
+            )
+        return LiveImplementationSnapshot(
+            workflow_status=workflow_status,
+            result=ImplementationResult.model_validate(await handle.result()),
         )
 
     async def approve(self, workflow_id: str, *, reviewer_note: str | None) -> None:
@@ -329,9 +377,86 @@ class SpecBuilderGuiService:
     def _map_closed_status(self, final_status: FinalStatus | None) -> GuiJobStatus:
         if final_status == "completed":
             return "completed"
+        if final_status == "needs_review":
+            return "needs_review"
         if final_status == "cancelled":
             return "cancelled"
         return "failed"
+
+    def _map_implementation_status(
+        self,
+        snapshot: LiveImplementationSnapshot | None,
+    ) -> str:
+        if snapshot is None:
+            return "not_requested"
+        if snapshot.result is not None:
+            return snapshot.result.status
+        if snapshot.status is not None:
+            return "running"
+        return "failed"
+
+    def _build_implementation_state(
+        self,
+        record: StoredJobRecord,
+        snapshot: LiveImplementationSnapshot | None = None,
+        *,
+        workflow_id: str | None = None,
+        result: ImplementationResult | None = None,
+    ) -> ImplementationState | None:
+        if record.implementation_request is None and workflow_id is None and result is None:
+            return None
+        implementation = record.implementation or ImplementationState(
+            enabled=record.implementation_request is not None,
+            request=record.implementation_request,
+        )
+        implementation.enabled = record.implementation_request is not None
+        implementation.request = record.implementation_request
+        implementation.workflow_id = workflow_id or implementation.workflow_id
+
+        current_result = result or (snapshot.result if snapshot is not None else None)
+        current_status = snapshot.status if snapshot is not None else None
+        if current_result is not None:
+            implementation.status = current_result.status
+            implementation.phase = (
+                "awaiting_review" if current_result.status == "needs_review" else current_result.status
+            )
+            implementation.repo_url = current_result.repo_url
+            implementation.default_branch = current_result.default_branch
+            implementation.working_branch = current_result.working_branch
+            implementation.template_id = current_result.template_id
+            implementation.commit_sha = current_result.commit_sha
+            implementation.changed_files = current_result.changed_files
+            implementation.codex_summary = current_result.codex_summary
+            implementation.validation_summary = current_result.validation.summary
+            implementation.validation_checks = current_result.validation.checks
+            implementation.publish_status = current_result.publish_status
+            implementation.failure_reason = current_result.failure_reason
+            implementation.artifact_uris = current_result.artifact_uris
+            return implementation
+
+        if current_status is not None:
+            implementation.status = "running"
+            implementation.phase = current_status.phase
+            implementation.repo_url = current_status.repo_url
+            implementation.default_branch = current_status.default_branch
+            implementation.working_branch = current_status.working_branch
+            implementation.template_id = current_status.template_id
+            implementation.commit_sha = current_status.commit_sha
+            implementation.changed_files = current_status.changed_files
+            implementation.codex_summary = current_status.codex_summary
+            implementation.validation_summary = (
+                current_status.validation.summary if current_status.validation else None
+            )
+            implementation.validation_checks = (
+                current_status.validation.checks if current_status.validation else {}
+            )
+            implementation.publish_status = current_status.publish_status
+            implementation.failure_reason = current_status.failure_reason
+            implementation.artifact_uris = current_status.artifact_uris
+            return implementation
+
+        implementation.status = "queued" if implementation.enabled else "not_requested"
+        return implementation
 
     def _download_artifact_uri(self, record: StoredJobRecord) -> str | None:
         if "approved_revision_spec_md" in record.artifact_uris:
@@ -466,6 +591,7 @@ class SpecBuilderGuiService:
             parent_job_id=record.parent_job_id,
             revision_feedback=record.revision_feedback,
             created_from_version=record.created_from_version,
+            implementation=record.implementation,
             last_synced_at=record.last_synced_at,
             last_error=record.last_error,
         )
@@ -546,6 +672,7 @@ class SpecBuilderGuiService:
             output_targets=request.output_targets,
             output_directory=output_directory,
             options=SpecBuilderOptions(require_human_approval=request.require_human_approval),
+            implementation_request=request.implementation_request,
         )
         started = await self.temporal_gateway.start_workflow(
             workflow_id=workflow_id,
@@ -564,8 +691,10 @@ class SpecBuilderGuiService:
             user_intent=request.user_intent,
             require_human_approval=request.require_human_approval,
             output_targets=request.output_targets,
+            implementation_request=request.implementation_request,
             stages=default_stage_states(),
         )
+        record.implementation = self._build_implementation_state(record)
         self.job_store.save_job(record)
         return CreateJobResponse(
             job_id=job_id,
@@ -583,12 +712,14 @@ class SpecBuilderGuiService:
         synced_at = utc_now()
         record.last_synced_at = synced_at
         record.last_error = None
+        implementation_workflow_id: str | None = None
+        implementation_snapshot: LiveImplementationSnapshot | None = None
         if snapshot.result is not None:
             record.final_workflow_status = snapshot.result.status
             record.status = self._map_closed_status(snapshot.result.status)
             record.current_phase = (
                 "completed"
-                if snapshot.result.status == "completed"
+                if snapshot.result.status in {"completed", "needs_review"}
                 else "cancelled"
                 if snapshot.result.status == "cancelled"
                 else "failed"
@@ -604,8 +735,14 @@ class SpecBuilderGuiService:
                 else []
             )
             record.current_draft_markdown = snapshot.result.markdown_spec or record.current_draft_markdown
-            if snapshot.result.status == "completed":
+            if snapshot.result.status in {"completed", "needs_review"}:
                 record.final_spec_markdown = snapshot.result.markdown_spec
+            implementation_workflow_id = snapshot.result.implementation_workflow_id
+            record.implementation = self._build_implementation_state(
+                record,
+                workflow_id=implementation_workflow_id,
+                result=snapshot.result.implementation_result,
+            )
         elif snapshot.status is not None:
             record.status = (
                 "waiting_for_human"
@@ -625,6 +762,25 @@ class SpecBuilderGuiService:
             record.current_draft_metadata = snapshot.status.current_draft_metadata
             if snapshot.current_draft is not None:
                 record.current_draft_markdown = snapshot.current_draft.markdown_spec
+            implementation_workflow_id = snapshot.status.implementation_workflow_id
+
+        if implementation_workflow_id and (
+            record.implementation is None or record.implementation.status in {"queued", "running"}
+        ):
+            try:
+                implementation_snapshot = await self.temporal_gateway.fetch_implementation_snapshot(
+                    implementation_workflow_id
+                )
+                record.implementation = self._build_implementation_state(
+                    record,
+                    implementation_snapshot,
+                    workflow_id=implementation_workflow_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                record.last_error = str(exc)
+        elif record.implementation_request is not None and record.implementation is None:
+            record.implementation = self._build_implementation_state(record)
+
         record.updated_at = synced_at
         self._refresh_stage_states(record, synced_at=synced_at)
         self.job_store.save_job(record)
@@ -862,6 +1018,7 @@ class SpecBuilderGuiService:
             user_intent=parent.user_intent,
             require_human_approval=parent.require_human_approval,
             output_targets=parent.output_targets,
+            implementation_request=None,
         )
         created = await self.create_job(create_job_request)
         revision_record = self.job_store.get_job(created.job_id)

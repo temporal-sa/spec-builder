@@ -2,6 +2,7 @@ import { startTransition, useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
 import { api } from "../api";
+import { ImplementationTimeline } from "../components/implementation-timeline";
 import { MarkdownPanel } from "../components/markdown-panel";
 import { ReviewActions } from "../components/review-actions";
 import { StatusBadge } from "../components/status-badge";
@@ -196,6 +197,98 @@ export function JobDetailPage() {
           </dl>
           <WorkflowTimeline stages={detail.stages} />
         </section>
+
+        {detail.implementation?.enabled ? (
+          <section className="surface-card">
+            <div className="section-heading">
+              <h2>Implementation</h2>
+              <p>Live child workflow state for the GitHub-backed Codex implementation run.</p>
+            </div>
+            <dl className="detail-list">
+              <div>
+                <dt>Status</dt>
+                <dd>{detail.implementation.status.replace(/_/g, " ")}</dd>
+              </div>
+              <div>
+                <dt>Phase</dt>
+                <dd>{detail.implementation.phase ?? "queued"}</dd>
+              </div>
+              <div>
+                <dt>Workflow</dt>
+                <dd>{detail.implementation.workflowId ?? "not started"}</dd>
+              </div>
+              <div>
+                <dt>Template</dt>
+                <dd>{detail.implementation.templateId ?? "pending"}</dd>
+              </div>
+              <div>
+                <dt>Repository</dt>
+                <dd>
+                  {detail.implementation.repoUrl ? (
+                    <a href={detail.implementation.repoUrl} target="_blank" rel="noreferrer">
+                      {detail.implementation.repoUrl}
+                    </a>
+                  ) : (
+                    "pending"
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Branch</dt>
+                <dd>{detail.implementation.workingBranch ?? "pending"}</dd>
+              </div>
+              <div>
+                <dt>Commit</dt>
+                <dd>{detail.implementation.commitSha ?? "pending"}</dd>
+              </div>
+              <div>
+                <dt>Publish</dt>
+                <dd>{detail.implementation.publishStatus ?? "pending"}</dd>
+              </div>
+            </dl>
+            <ImplementationTimeline implementation={detail.implementation} />
+            {detail.implementation.codexSummary ? (
+              <>
+                <h3>Codex Summary</h3>
+                <p>{detail.implementation.codexSummary}</p>
+              </>
+            ) : null}
+            {detail.implementation.validationSummary ? (
+              <>
+                <h3>Validation</h3>
+                <p>{detail.implementation.validationSummary}</p>
+              </>
+            ) : null}
+            {Object.keys(detail.implementation.validationChecks).length > 0 ? (
+              <>
+                <h3>Validation Checks</h3>
+                <ul className="copy-list">
+                  {Object.entries(detail.implementation.validationChecks).map(([name, status]) => (
+                    <li key={name}>
+                      <strong>{name}</strong> {status}
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ) : null}
+            {detail.implementation.changedFiles.length > 0 ? (
+              <>
+                <h3>Changed Files</h3>
+                <ul className="copy-list">
+                  {detail.implementation.changedFiles.map((path) => (
+                    <li key={path}>{path}</li>
+                  ))}
+                </ul>
+              </>
+            ) : null}
+            {detail.implementation.failureReason ? (
+              <>
+                <h3>Failure Reason</h3>
+                <p className="inline-error">{detail.implementation.failureReason}</p>
+              </>
+            ) : null}
+          </section>
+        ) : null}
 
         <section className="surface-card">
           <div className="section-heading">

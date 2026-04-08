@@ -3,6 +3,7 @@ export type JobStatus =
   | "running"
   | "waiting_for_human"
   | "completed"
+  | "needs_review"
   | "failed"
   | "cancelled";
 
@@ -14,6 +15,7 @@ export type WorkflowPhase =
   | "draft"
   | "best_practices_review"
   | "supervisor"
+  | "implementation"
   | "waiting_for_human"
   | "waiting_for_approval"
   | "completed"
@@ -40,6 +42,17 @@ export type ReviewFeedbackEntry = {
   author: string;
   kind: "feedback" | "approval" | "rejection" | "force_finalize" | "cancel";
   text?: string | null;
+};
+
+export type ImplementationRequest = {
+  sdk: "python" | "typescript" | "go" | "java";
+  repoOwner: string;
+  repoName: string;
+  repoVisibility: "private" | "internal" | "public";
+  defaultBranch: string;
+  workingBranch?: string | null;
+  templateOverride?: string | null;
+  additionalContext: Record<string, string>;
 };
 
 export type StageState = {
@@ -82,6 +95,26 @@ export type TraceabilityEntry = {
 export type TraceabilitySummary = {
   entries: TraceabilityEntry[];
   uncoveredClaims: string[];
+};
+
+export type ImplementationState = {
+  enabled: boolean;
+  request?: ImplementationRequest | null;
+  workflowId?: string | null;
+  status: "not_requested" | "queued" | "running" | "succeeded" | "needs_review" | "failed" | "cancelled";
+  phase?: string | null;
+  repoUrl?: string | null;
+  defaultBranch?: string | null;
+  workingBranch?: string | null;
+  templateId?: string | null;
+  commitSha?: string | null;
+  changedFiles: string[];
+  codexSummary?: string | null;
+  validationSummary?: string | null;
+  validationChecks: Record<string, string>;
+  publishStatus?: string | null;
+  failureReason?: string | null;
+  artifactUris: Record<string, string>;
 };
 
 export type JobSummary = {
@@ -130,6 +163,7 @@ export type JobDetail = {
   parentJobId?: string | null;
   revisionFeedback?: string | null;
   createdFromVersion?: number | null;
+  implementation?: ImplementationState | null;
   lastSyncedAt?: string | null;
   lastError?: string | null;
 };
@@ -141,6 +175,7 @@ export type CreateJobRequest = {
   userIntent?: string;
   requireHumanApproval?: boolean;
   outputTargets?: Array<"markdown_spec" | "structured_json">;
+  implementationRequest?: ImplementationRequest | null;
 };
 
 export type CreateJobResponse = {

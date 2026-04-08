@@ -14,12 +14,18 @@ from temporalio.api.enums.v1 import WorkflowExecutionStatus
 from src.spec_builder_gui.api_models import CreateJobRequest, StoredJobRecord
 from src.spec_builder_gui.job_store import GuiJobStore, path_to_uri, uri_to_path
 from src.spec_builder_gui.server import create_app
-from src.spec_builder_gui.service import LiveWorkflowSnapshot, SpecBuilderGuiService, StartedWorkflow
+from src.spec_builder_gui.service import (
+    LiveImplementationSnapshot,
+    LiveWorkflowSnapshot,
+    SpecBuilderGuiService,
+    StartedWorkflow,
+)
 from src.workflows.spec_builder.custom_types import (
     BestPracticesReviewOutput,
     BestPracticesViolation,
     DraftMetadata,
     DraftSpecOutput,
+    ImplementationRequestConfig,
     SpecBuilderInput,
     SpecBuilderResult,
     SpecBuilderStatus,
@@ -27,6 +33,11 @@ from src.workflows.spec_builder.custom_types import (
     StructuredSpecComponent,
     TraceabilityEntry,
     TraceabilitySummary,
+)
+from src.workflows.spec_implementation.custom_types import (
+    ImplementationResult,
+    ImplementationWorkflowStatus,
+    ValidationResult,
 )
 
 
@@ -152,12 +163,56 @@ def build_completed_snapshot(job_id: str, spec_path: Path) -> LiveWorkflowSnapsh
     )
 
 
+def build_running_implementation_snapshot() -> LiveImplementationSnapshot:
+    """Build a running implementation child snapshot."""
+    return LiveImplementationSnapshot(
+        workflow_status=WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_RUNNING,
+        status=ImplementationWorkflowStatus(
+            spec_id="job-impl",
+            phase="running_codex",
+            template_id="python-template",
+            repo_url="https://github.com/acme/workflow-repo",
+            default_branch="main",
+            working_branch="codex/job-impl",
+            changed_files=["README.md"],
+            codex_summary="Codex is updating the repo.",
+            publish_status=None,
+            artifact_uris={"codex_stdout": "file:///tmp/codex.jsonl"},
+            final_status=None,
+        ),
+    )
+
+
+def build_completed_implementation_result(status: str = "succeeded") -> ImplementationResult:
+    """Build a completed implementation result."""
+    return ImplementationResult(
+        status=status,
+        template_id="python-template",
+        template_repo_url="https://github.com/acme/python-template",
+        repo_url="https://github.com/acme/workflow-repo",
+        default_branch="main",
+        working_branch="codex/job-impl",
+        commit_sha="abc123",
+        changed_files=["README.md"],
+        codex_summary="Codex updated the repo.",
+        validation=ValidationResult(
+            passed=status == "succeeded",
+            checks={"tests": "passed" if status == "succeeded" else "failed"},
+            summary="Validation passed." if status == "succeeded" else "Validation failed.",
+        ),
+        publish_status="pushed",
+        failure_reason=None,
+        artifact_uris={"codex_stdout": "file:///tmp/codex.jsonl"},
+    )
+
+
 class FakeTemporalGateway:
     """Fake Temporal gateway for GUI backend tests."""
 
     def __init__(self) -> None:
         self.started_inputs: list[tuple[str, str, SpecBuilderInput]] = []
         self.snapshots: dict[str, LiveWorkflowSnapshot] = {}
+        self.implementation_snapshots: dict[str, LiveImplementationSnapshot] = {}
         self.snapshot_errors: dict[str, Exception] = {}
         self.action_errors: dict[str, Exception] = {}
         self.approve_calls: list[tuple[str, str | None]] = []
@@ -180,6 +235,9 @@ class FakeTemporalGateway:
         if workflow_id in self.snapshot_errors:
             raise self.snapshot_errors[workflow_id]
         return self.snapshots[workflow_id]
+
+    async def fetch_implementation_snapshot(self, workflow_id: str) -> LiveImplementationSnapshot:
+        return self.implementation_snapshots[workflow_id]
 
     async def approve(self, workflow_id: str, *, reviewer_note: str | None) -> None:
         if "approve" in self.action_errors:
@@ -275,6 +333,34 @@ async def test_post_jobs_should_start_workflow_with_expected_input(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_post_jobs_should_include_optional_implementation_request(tmp_path: Path) -> None:
+    """Creating a job can include implementation launch settings."""
+    output_directory = tmp_path / "output"
+    output_directory.mkdir()
+    async with app_client(tmp_path) as (client, _service, gateway):
+        artifact = await upload_test_artifact(client)
+        response = await client.post(
+            "/api/jobs",
+            json=CreateJobRequest(
+                project_name="Spotify Sync",
+                output_directory=str(output_directory),
+                artifact_ids=[str(artifact["artifactId"])],
+                implementation_request=ImplementationRequestConfig(
+                    sdk="python",
+                    repo_owner="acme",
+                    repo_name="workflow-repo",
+                    repo_visibility="private",
+                    default_branch="main",
+                ),
+            ).model_dump(by_alias=True),
+        )
+
+        assert response.status == 201
+        assert gateway.started_inputs[0][2].implementation_request is not None
+        assert gateway.started_inputs[0][2].implementation_request.repo_name == "workflow-repo"
+
+
+@pytest.mark.asyncio
 async def test_get_jobs_and_detail_should_merge_live_temporal_state(tmp_path: Path) -> None:
     """List and detail endpoints should refresh active jobs from Temporal state."""
     output_directory = tmp_path / "output"
@@ -307,6 +393,47 @@ async def test_get_jobs_and_detail_should_merge_live_temporal_state(tmp_path: Pa
         assert detail_payload["status"] == "running"
         assert detail_payload["currentPhase"] == "draft"
         assert detail_payload["currentDraftMarkdown"].startswith("# Spec")
+
+
+@pytest.mark.asyncio
+async def test_get_job_detail_should_include_nested_implementation_state(tmp_path: Path) -> None:
+    """Detail endpoint should merge the child implementation workflow state once launched."""
+    output_directory = tmp_path / "output"
+    output_directory.mkdir()
+    async with app_client(tmp_path) as (client, service, gateway):
+        artifact = await upload_test_artifact(client)
+        created = await client.post(
+            "/api/jobs",
+            json=CreateJobRequest(
+                project_name="Implementation Detail",
+                output_directory=str(output_directory),
+                artifact_ids=[str(artifact["artifactId"])],
+                implementation_request=ImplementationRequestConfig(
+                    sdk="python",
+                    repo_owner="acme",
+                    repo_name="workflow-repo",
+                    repo_visibility="private",
+                    default_branch="main",
+                ),
+            ).model_dump(by_alias=True),
+        )
+        job_id = (await created.json())["jobId"]
+        record = service.job_store.get_job(job_id)
+        assert record is not None
+        gateway.snapshots[record.workflow_id] = build_running_snapshot(job_id, phase="implementation")
+        gateway.snapshots[record.workflow_id].status = gateway.snapshots[record.workflow_id].status.model_copy(
+            update={"implementation_workflow_id": "implementation-child-1"}
+        )
+        gateway.implementation_snapshots["implementation-child-1"] = build_running_implementation_snapshot()
+
+        detail_response = await client.get(f"/api/jobs/{job_id}")
+        payload = await detail_response.json()
+
+        assert detail_response.status == 200
+        assert payload["implementation"]["enabled"] is True
+        assert payload["implementation"]["workflowId"] == "implementation-child-1"
+        assert payload["implementation"]["phase"] == "running_codex"
+        assert payload["implementation"]["repoUrl"] == "https://github.com/acme/workflow-repo"
 
 
 @pytest.mark.asyncio
@@ -530,6 +657,8 @@ async def test_post_revise_should_create_revision_job_with_parent_context(tmp_pa
         assert revision_record is not None
         assert revision_record.parent_job_id == "job-parent"
         assert revision_record.revision_feedback == "Add stronger review UX."
+        assert revision_record.implementation_request is None
+        assert revision_record.implementation is None
         assert gateway.started_inputs[-1][2].artifacts[-2].type == "markdown"
         assert gateway.started_inputs[-1][2].artifacts[-1].type == "notes"
 

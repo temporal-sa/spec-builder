@@ -11,6 +11,7 @@ from src.workflows.spec_builder.custom_types import (
     BestPracticesViolation,
     DraftMetadata,
     FinalStatus,
+    ImplementationRequestConfig,
     OutputTarget,
     PendingHumanAction,
     TraceabilitySummary,
@@ -22,6 +23,7 @@ GuiJobStatus = Literal[
     "running",
     "waiting_for_human",
     "completed",
+    "needs_review",
     "failed",
     "cancelled",
 ]
@@ -38,6 +40,15 @@ StageName = Literal[
 ]
 StageExecutionStatus = Literal["not_started", "running", "completed", "failed", "skipped"]
 ReviewAction = Literal["approve", "reject", "feedback", "force_finalize", "cancel"]
+ImplementationJobStatus = Literal[
+    "not_requested",
+    "queued",
+    "running",
+    "succeeded",
+    "needs_review",
+    "failed",
+    "cancelled",
+]
 
 
 def to_camel(value: str) -> str:
@@ -90,6 +101,28 @@ class StageState(ApiModel):
     message: str | None = None
 
 
+class ImplementationState(ApiModel):
+    """Nested implementation workflow state exposed to the GUI."""
+
+    enabled: bool = False
+    request: ImplementationRequestConfig | None = None
+    workflow_id: str | None = None
+    status: ImplementationJobStatus = "not_requested"
+    phase: str | None = None
+    repo_url: str | None = None
+    default_branch: str | None = None
+    working_branch: str | None = None
+    template_id: str | None = None
+    commit_sha: str | None = None
+    changed_files: list[str] = Field(default_factory=list)
+    codex_summary: str | None = None
+    validation_summary: str | None = None
+    validation_checks: dict[str, str] = Field(default_factory=dict)
+    publish_status: str | None = None
+    failure_reason: str | None = None
+    artifact_uris: dict[str, str] = Field(default_factory=dict)
+
+
 class JobSummary(ApiModel):
     """Summary view for one job in list responses."""
 
@@ -140,6 +173,7 @@ class JobDetail(ApiModel):
     parent_job_id: str | None = None
     revision_feedback: str | None = None
     created_from_version: int | None = None
+    implementation: ImplementationState | None = None
     last_synced_at: datetime | None = None
     last_error: str | None = None
 
@@ -155,6 +189,7 @@ class CreateJobRequest(ApiModel):
     output_targets: list[OutputTarget] = Field(
         default_factory=lambda: ["markdown_spec", "structured_json"]
     )
+    implementation_request: ImplementationRequestConfig | None = None
 
 
 class CreateJobResponse(ApiModel):
@@ -247,5 +282,7 @@ class StoredJobRecord(ApiModel):
     parent_job_id: str | None = None
     revision_feedback: str | None = None
     created_from_version: int | None = None
+    implementation_request: ImplementationRequestConfig | None = None
+    implementation: ImplementationState | None = None
     last_synced_at: datetime | None = None
     last_error: str | None = None

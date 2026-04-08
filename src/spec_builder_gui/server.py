@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from aiohttp import web
+from pydantic import ValidationError
 
 from src.spec_builder_gui.api_models import (
     CreateJobRequest,
@@ -44,6 +45,8 @@ async def error_middleware(request: web.Request, handler) -> web.StreamResponse:
         return await handler(request)
     except GuiServiceError as exc:
         return json_response({"error": str(exc)}, status=exc.status_code)
+    except ValidationError as exc:
+        return json_response({"error": "Invalid request payload.", "details": exc.errors()}, status=400)
 
 
 def frontend_dist_exists(frontend_dist_dir: Path) -> bool:
